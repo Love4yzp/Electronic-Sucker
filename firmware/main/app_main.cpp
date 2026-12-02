@@ -71,6 +71,12 @@ sucker::Controller    g_ctrl(g_driver, &g_nvs);
 sucker::Protocol      g_proto(g_ctrl, broadcastAll, nullptr, wifiCommandBridge, nullptr);
 QueueHandle_t         g_cmdQueue = nullptr;
 
+void syncNetStatus() {
+  sucker::NetStatus net;
+  net_manager_get_status(net, http_server_has_ws_control(), http_server_ws_view_count());
+  g_proto.setNetStatus(net);
+}
+
 void executeRequest(const CmdRequest& req) {
   ReplyTarget target;
   target.source = req.source;
@@ -80,14 +86,12 @@ void executeRequest(const CmdRequest& req) {
     target.httpCap = sizeof(req.httpCtx->replyBuf);
   }
 
-  // 在消费每条命令前刷新网络状态快照，保证 status 返回最新 IP/RSSI/WS 计数
-  sucker::NetStatus net;
-  net_manager_get_status(net, http_server_ws_client_count());
-  g_proto.setNetStatus(net);
+  // 在消费每条命令前刷新网络状态快照，保证 status 返回最新 IP/RSSI/WS 角色计数
+  syncNetStatus();
 
   const uint32_t cmdNow = board_now_ms();
   if (req.isRest) {
-    const int code = g_proto.handleRest(req.restCmd, req.payload, cmdNow, unicastReply, &target);
+    const int code = g_proto.handleRest(req.restCmd, req.payload, cmdNow, unicastReply, &target, req.role);
     if (req.httpCtx != nullptr) {
       req.httpCtx->httpStatus = code;
       if (req.httpCtx->sem != nullptr) {
@@ -96,7 +100,7 @@ void executeRequest(const CmdRequest& req) {
       http_reply_ctx_release(req.httpCtx);
     }
   } else {
-    g_proto.handleLine(req.payload, cmdNow, unicastReply, &target);
+    g_proto.handleLine(req.payload, cmdNow, unicastReply, &target, req.role);
   }
 }
 
@@ -128,19 +132,17 @@ void controlTask(void*) {
     if (board_poll_boot_reset(now)) {
       g_ctrl.stop(now);
       net_manager_reset_wifi();
-      sucker::NetStatus net;
-      net_manager_get_status(net, http_server_ws_client_count());
-      g_proto.setNetStatus(net);
+      syncNetStatus();
       g_proto.emitWifiReset(now);
     }
 
-    // ⑤ 每 200 ms 轮询一次网络状态机（超时回落 APSTA / 空闲重连 / 收敛回 STA）
+    // ⑤ 每 200 ms 轮询一次网络状态机与 WS 角色变化（及时同步 ws_control / ws_views）
     if (static_cast<int32_t>(now - lastNetPollAt) >= 200) {
       lastNetPollAt = now;
-      if (net_manager_poll(now, g_ctrl.anyOutputActive())) {
-        sucker::NetStatus net;
-        net_manager_get_status(net, http_server_ws_client_count());
-        g_proto.setNetStatus(net);
+      const bool netChanged = net_manager_poll(now, g_ctrl.anyOutputActive());
+      const bool wsChanged  = http_server_consume_ws_dirty();
+      if (netChanged || wsChanged) {
+        syncNetStatus();
         g_proto.emitState(now, true);
       }
     }
@@ -175,9 +177,7 @@ extern "C" void app_main(void) {
   net_manager_init(&g_nvs);
   http_server_start(g_cmdQueue);
 
-  sucker::NetStatus net;
-  net_manager_get_status(net, http_server_ws_client_count());
-  g_proto.setNetStatus(net);
+  syncNetStatus();
   g_proto.emitBoot(board_now_ms());
 
   // 6. 启动高优先级 Control Task（唯一独占 I2C 总线与 Controller 状态机）

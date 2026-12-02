@@ -321,9 +321,11 @@ bool net_manager_is_ap_active() {
   return ap;
 }
 
-void net_manager_get_status(sucker::NetStatus& out, uint8_t wsClients) {
+void net_manager_get_status(sucker::NetStatus& out, bool wsControl, uint8_t wsViews) {
   out           = sucker::NetStatus{};
-  out.wsClients = wsClients;
+  out.wsControl = wsControl;
+  out.wsViews   = wsViews;
+  out.wsClients = static_cast<uint8_t>((wsControl ? 1U : 0U) + wsViews);
   if (g_lock == nullptr) return;
 
   xSemaphoreTake(g_lock, portMAX_DELAY);

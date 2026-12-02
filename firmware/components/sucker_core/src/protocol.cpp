@@ -503,6 +503,10 @@ size_t Protocol::formatStateJson(char* out, size_t outSize, uint32_t now) const 
   }
   sb.appendRaw(",\"mdns\":");
   sb.appendJsonString(net_.mdns);
+  sb.appendRaw(",\"ws_control\":");
+  sb.appendRaw(net_.wsControl ? "true" : "false");
+  sb.appendRaw(",\"ws_views\":");
+  sb.appendU32(net_.wsViews);
   sb.appendRaw(",\"ws_clients\":");
   sb.appendU32(net_.wsClients);
   sb.appendChar('}');
@@ -535,14 +539,15 @@ void Protocol::emitWifiReset(uint32_t now) {
 void Protocol::handleLine(const char* line,
                           uint32_t    now,
                           WriteLineFn replyFn,
-                          void*       replyCtx) {
+                          void*       replyCtx,
+                          AccessRole  role) {
   const char* p = skipWs(line);
   if (!p || *p == '\0') return;
 
   if (*p == '{') {
-    handleJsonObject(p, nullptr, now, replyFn, replyCtx);
+    handleJsonObject(p, nullptr, now, replyFn, replyCtx, role);
   } else {
-    handleTextLine(p, now, replyFn, replyCtx);
+    handleTextLine(p, now, replyFn, replyCtx, role);
   }
 }
 
@@ -550,19 +555,21 @@ int Protocol::handleRest(const char* cmdName,
                          const char* jsonBody,
                          uint32_t    now,
                          WriteLineFn replyFn,
-                         void*       replyCtx) {
+                         void*       replyCtx,
+                         AccessRole  role) {
   const char* body = skipWs(jsonBody);
   if (!body || *body == '\0') {
     body = "{}";
   }
-  return handleJsonObject(body, cmdName, now, replyFn, replyCtx);
+  return handleJsonObject(body, cmdName, now, replyFn, replyCtx, role);
 }
 
 int Protocol::handleJsonObject(const char* json,
                                const char* forcedCmd,
                                uint32_t    now,
                                WriteLineFn replyFn,
-                               void*       replyCtx) {
+                               void*       replyCtx,
+                               AccessRole  role) {
   FlatJsonObj obj;
   if (!parseFlatJsonObject(json, obj)) {
     emitErrorTo(replyFn, replyCtx, "invalid_json", "malformed JSON object");
@@ -603,6 +610,31 @@ int Protocol::handleJsonObject(const char* json,
     return 200;
   }
 
+  if (equalsIgnoreCase(cmd, "stop") || equalsIgnoreCase(cmd, "off")) {
+    // 物理安全优先：急停对所有角色（control / view / HTTP）永远放行
+    ctrl_.stop(now);
+    char buf[96];
+    StrBuilder sb(buf, sizeof(buf));
+    sb.appendChar('{');
+    appendIdPrefix(sb, idField);
+    sb.appendRaw("\"ok\":\"stop\"}");
+    sendReply(replyFn, replyCtx, buf);
+    emitState(now, true);
+    return 200;
+  }
+
+  const bool isControlCmd =
+      equalsIgnoreCase(cmd, "ping") || equalsIgnoreCase(cmd, "pick") ||
+      equalsIgnoreCase(cmd, "drop") || equalsIgnoreCase(cmd, "test") ||
+      equalsIgnoreCase(cmd, "config") || equalsIgnoreCase(cmd, "wifi");
+  if (isControlCmd && role != AccessRole::Full) {
+    // 绝不调用 ctrl_.touch(now)，防止只读连接或被拦截请求喂看门狗
+    if (role == AccessRole::ViewOnly) {
+      return sendErr(403, "readonly_role", "view role only allows status and stop");
+    }
+    return sendErr(409, "control_busy", "a WebSocket control client is active");
+  }
+
   if (equalsIgnoreCase(cmd, "ping")) {
     ctrl_.touch(now);
     char buf[128];
@@ -613,18 +645,6 @@ int Protocol::handleJsonObject(const char* json,
     sb.appendU32(now);
     sb.appendChar('}');
     sendReply(replyFn, replyCtx, buf);
-    return 200;
-  }
-
-  if (equalsIgnoreCase(cmd, "stop") || equalsIgnoreCase(cmd, "off")) {
-    ctrl_.stop(now);
-    char buf[96];
-    StrBuilder sb(buf, sizeof(buf));
-    sb.appendChar('{');
-    appendIdPrefix(sb, idField);
-    sb.appendRaw("\"ok\":\"stop\"}");
-    sendReply(replyFn, replyCtx, buf);
-    emitState(now, true);
     return 200;
   }
 
@@ -834,7 +854,8 @@ int Protocol::handleJsonObject(const char* json,
 void Protocol::handleTextLine(const char* line,
                               uint32_t    now,
                               WriteLineFn replyFn,
-                              void*       replyCtx) {
+                              void*       replyCtx,
+                              AccessRole  role) {
   char copy[SERIAL_LINE_BUF_LEN];
   copyStr(copy, sizeof(copy), line);
 
@@ -862,16 +883,39 @@ void Protocol::handleTextLine(const char* line,
     return;
   }
 
-  if (equalsIgnoreCase(cmd, "PING")) {
-    ctrl_.touch(now);
-    sendReply(replyFn, replyCtx, "PONG");
-    return;
-  }
-
   if (equalsIgnoreCase(cmd, "STOP") || equalsIgnoreCase(cmd, "OFF")) {
+    // 急停对所有角色永远放行
     ctrl_.stop(now);
     sendReply(replyFn, replyCtx, "{\"ok\":\"stop\"}");
     emitState(now, true);
+    return;
+  }
+
+  if (equalsIgnoreCase(cmd, "HELP")) {
+    sendReply(replyFn, replyCtx,
+              "JSON: {\"cmd\":\"pick|drop|stop|test|status|ping|config|wifi\",...} | "
+              "TEXT: PICK[1|2] [ms] | DROP[1|2] [ms] | STOP | TEST P1|P2|V1|V2 [ms] | "
+              "SET pick_ms|drop_ms|watchdog N | MODE servo|digital | WIFI <ssid> [pass] | WIFI RESET | STATUS | PING");
+    return;
+  }
+
+  const bool isControlText =
+      equalsIgnoreCase(cmd, "PING") || strncasecmp(cmd, "PICK", 4) == 0 ||
+      strncasecmp(cmd, "DROP", 4) == 0 || equalsIgnoreCase(cmd, "TEST") ||
+      equalsIgnoreCase(cmd, "MODE") || equalsIgnoreCase(cmd, "SET") ||
+      equalsIgnoreCase(cmd, "WIFI");
+  if (isControlText && role != AccessRole::Full) {
+    if (role == AccessRole::ViewOnly) {
+      emitErrorTo(replyFn, replyCtx, "readonly_role", "view role only allows status and stop");
+    } else {
+      emitErrorTo(replyFn, replyCtx, "control_busy", "a WebSocket control client is active");
+    }
+    return;
+  }
+
+  if (equalsIgnoreCase(cmd, "PING")) {
+    ctrl_.touch(now);
+    sendReply(replyFn, replyCtx, "PONG");
     return;
   }
 
@@ -1034,14 +1078,6 @@ void Protocol::handleTextLine(const char* line,
     sendReply(replyFn, replyCtx, wcmd.action == WifiAction::Reset
                                      ? "{\"ok\":\"wifi\",\"action\":\"reset\"}"
                                      : "{\"ok\":\"wifi\",\"action\":\"set\"}");
-    return;
-  }
-
-  if (equalsIgnoreCase(cmd, "HELP")) {
-    sendReply(replyFn, replyCtx,
-              "JSON: {\"cmd\":\"pick|drop|stop|test|status|ping|config|wifi\",...} | "
-              "TEXT: PICK[1|2] [ms] | DROP[1|2] [ms] | STOP | TEST P1|P2|V1|V2 [ms] | "
-              "SET pick_ms|drop_ms|watchdog N | MODE servo|digital | WIFI <ssid> [pass] | WIFI RESET | STATUS | PING");
     return;
   }
 

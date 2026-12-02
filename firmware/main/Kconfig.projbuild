@@ -99,10 +99,10 @@ config SUCKER_STA_RETRY_INTERVAL_MS
     int "Idle STA retry interval while in AP+STA fallback mode (ms)"
     default 30000
 
-config SUCKER_WS_MAX_CLIENTS
-    int "Maximum concurrent WebSocket clients"
-    range 1 8
-    default 4
+config SUCKER_WS_MAX_VIEWS
+    int "Maximum concurrent WebSocket view-only clients (control is always exclusive: 1)"
+    range 1 6
+    default 3
 
 endmenu
 

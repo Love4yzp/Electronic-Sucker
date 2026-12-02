@@ -16,18 +16,20 @@
 namespace sucker_app {
 namespace {
 
-constexpr size_t MAX_WS_CLIENTS   = CONFIG_SUCKER_WS_MAX_CLIENTS;
+constexpr size_t MAX_WS_VIEWS = CONFIG_SUCKER_WS_MAX_VIEWS;
 
-httpd_handle_t    g_server        = nullptr;
-QueueHandle_t     g_cmdQueue      = nullptr;
-SemaphoreHandle_t g_wsLock        = nullptr;
-portMUX_TYPE      g_httpCtxMux    = portMUX_INITIALIZER_UNLOCKED;
+httpd_handle_t    g_server       = nullptr;
+QueueHandle_t     g_cmdQueue     = nullptr;
+SemaphoreHandle_t g_wsLock       = nullptr;
+portMUX_TYPE      g_httpCtxMux   = portMUX_INITIALIZER_UNLOCKED;
 
 struct WsSlot {
   int      fd      = -1;
   uint32_t addedAt = 0;
 };
-WsSlot g_wsSlots[MAX_WS_CLIENTS];
+int           g_wsControlFd = -1;
+WsSlot        g_wsViews[MAX_WS_VIEWS];
+volatile bool g_wsStateDirty = false;
 
 // 仅在 AP 配网模式下使用的极简 ~1 KB 配网表单（零 JS 框架、零控制面板）
 constexpr char kApSetupHtml[] =
@@ -69,14 +71,20 @@ void setHttpStatus(httpd_req_t* req, int code) {
     case 200: httpd_resp_set_status(req, "200 OK"); break;
     case 204: httpd_resp_set_status(req, "204 No Content"); break;
     case 400: httpd_resp_set_status(req, "400 Bad Request"); break;
+    case 403: httpd_resp_set_status(req, "403 Forbidden"); break;
     case 404: httpd_resp_set_status(req, "404 Not Found"); break;
+    case 409: httpd_resp_set_status(req, "409 Conflict"); break;
     case 503: httpd_resp_set_status(req, "503 Service Unavailable"); break;
     default:  httpd_resp_set_status(req, "500 Internal Server Error"); break;
   }
 }
 
 // 同步 RPC：将 REST 命令投递到 cmdQueue 并阻塞等待 Control Task 返回真实结果
-int dispatchRestSync(const char* cmdName, const char* body, char* replyBuf, size_t replyCap) {
+int dispatchRestSync(const char*        cmdName,
+                     const char*        body,
+                     char*              replyBuf,
+                     size_t             replyCap,
+                     sucker::AccessRole role = sucker::AccessRole::Full) {
   if (g_cmdQueue == nullptr) {
     snprintf(replyBuf, replyCap, "{\"err\":\"not_ready\"}");
     return 503;
@@ -90,6 +98,7 @@ int dispatchRestSync(const char* cmdName, const char* body, char* replyBuf, size
 
   CmdRequest req;
   req.source  = CmdSource::Http;
+  req.role    = role;
   req.isRest  = true;
   req.httpCtx = ctx;
   strncpy(req.restCmd, cmdName, sizeof(req.restCmd) - 1);
@@ -192,7 +201,9 @@ esp_err_t handleApiPost(httpd_req_t* req) {
   }
 
   char reply[HTTP_REPLY_CAP];
-  const int code = dispatchRestSync(cmdName, body, reply, sizeof(reply));
+  const sucker::AccessRole role =
+      http_server_has_ws_control() ? sucker::AccessRole::HttpBusy : sucker::AccessRole::Full;
+  const int code = dispatchRestSync(cmdName, body, reply, sizeof(reply), role);
   setHttpStatus(req, code);
   return httpd_resp_sendstr(req, reply);
 }
@@ -276,7 +287,8 @@ esp_err_t handleRootGet(httpd_req_t* req) {
   char info[256];
   snprintf(info, sizeof(info),
            "{\"device_id\":\"%s\",\"fw\":\"%s\",\"board\":\"%s\","
-           "\"status\":\"/api/v1/status\",\"ws\":\"/ws\"}",
+           "\"status\":\"/api/v1/status\",\"ws\":\"/ws\","
+           "\"ws_control\":\"/ws?role=control\",\"ws_view\":\"/ws?role=view\"}",
            devId, sucker::FW_VERSION, CONFIG_SUCKER_BOARD_NAME);
   return httpd_resp_sendstr(req, info);
 }
@@ -350,67 +362,34 @@ esp_err_t handleCaptiveRedirect(httpd_req_t* req) {
   return httpd_resp_send(req, nullptr, 0);
 }
 
-// ------------------------------ WebSocket 管理 ------------------------------
-
-void wsTrackClient(int fd) {
-  if (g_wsLock == nullptr || fd < 0) return;
-  int evictFd = -1;
-
-  xSemaphoreTake(g_wsLock, portMAX_DELAY);
-  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
-    if (g_wsSlots[i].fd == fd) {
-      xSemaphoreGive(g_wsLock);
-      return;
-    }
-  }
-  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
-    if (g_wsSlots[i].fd < 0) {
-      g_wsSlots[i].fd      = fd;
-      g_wsSlots[i].addedAt = board_now_ms();
-      xSemaphoreGive(g_wsLock);
-      return;
-    }
-  }
-  // 达到并发上限：替换最旧连接，防僵尸连接耗尽槽位与堆内存
-  size_t oldest = 0;
-  for (size_t i = 1; i < MAX_WS_CLIENTS; ++i) {
-    if (static_cast<int32_t>(g_wsSlots[i].addedAt - g_wsSlots[oldest].addedAt) < 0) {
-      oldest = i;
-    }
-  }
-  evictFd                  = g_wsSlots[oldest].fd;
-  g_wsSlots[oldest].fd     = fd;
-  g_wsSlots[oldest].addedAt = board_now_ms();
-  xSemaphoreGive(g_wsLock);
-
-  if (evictFd >= 0 && g_server != nullptr) {
-    httpd_sess_trigger_close(g_server, evictFd);
-  }
-}
-
-void wsRemoveClient(int fd) {
-  if (g_wsLock == nullptr || fd < 0) return;
-  xSemaphoreTake(g_wsLock, portMAX_DELAY);
-  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
-    if (g_wsSlots[i].fd == fd) {
-      g_wsSlots[i].fd = -1;
-    }
-  }
-  xSemaphoreGive(g_wsLock);
-}
-
-void onSessionClose(httpd_handle_t, int sockfd) {
-  wsRemoveClient(sockfd);
-  if (sockfd >= 0) {
-    close(sockfd);
-  }
-}
+// ------------------------------ WebSocket 角色管理 ------------------------------
 
 struct WsAsyncMsg {
   int    fd;
+  bool   closeAfter;
   size_t len;
   char   data[640];
 };
+
+void wsRemoveClient(int fd) {
+  if (g_wsLock == nullptr || fd < 0) return;
+  bool changed = false;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  if (g_wsControlFd == fd) {
+    g_wsControlFd = -1;
+    changed       = true;
+  }
+  for (size_t i = 0; i < MAX_WS_VIEWS; ++i) {
+    if (g_wsViews[i].fd == fd) {
+      g_wsViews[i].fd = -1;
+      changed         = true;
+    }
+  }
+  if (changed) {
+    g_wsStateDirty = true;
+  }
+  xSemaphoreGive(g_wsLock);
+}
 
 void wsAsyncSendWorker(void* arg) {
   auto* msg = static_cast<WsAsyncMsg*>(arg);
@@ -422,23 +401,164 @@ void wsAsyncSendWorker(void* arg) {
     if (httpd_ws_send_frame_async(g_server, msg->fd, &frame) != ESP_OK) {
       wsRemoveClient(msg->fd);
     }
+    if (msg->closeAfter) {
+      httpd_sess_trigger_close(g_server, msg->fd);
+    }
   }
   free(msg);
+}
+
+void wsQueueSend(int fd, const char* line, bool closeAfter) {
+  if (g_server == nullptr || fd < 0 || !line) return;
+  auto* msg = static_cast<WsAsyncMsg*>(malloc(sizeof(WsAsyncMsg)));
+  if (!msg) return;
+  msg->fd         = fd;
+  msg->closeAfter = closeAfter;
+  strncpy(msg->data, line, sizeof(msg->data) - 1);
+  msg->data[sizeof(msg->data) - 1] = '\0';
+  msg->len                         = strlen(msg->data);
+  if (httpd_queue_work(g_server, wsAsyncSendWorker, msg) != ESP_OK) {
+    free(msg);
+  }
+}
+
+void wsSendSyncText(httpd_req_t* req, const char* text) {
+  if (!req || !text) return;
+  httpd_ws_frame_t frame = {};
+  frame.type             = HTTPD_WS_TYPE_TEXT;
+  frame.payload          = reinterpret_cast<uint8_t*>(const_cast<char*>(text));
+  frame.len              = strlen(text);
+  httpd_ws_send_frame(req, &frame);
+}
+
+bool wsRegisterControl(int fd, bool force, int& preemptedFd) {
+  preemptedFd = -1;
+  if (g_wsLock == nullptr || fd < 0) return false;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+
+  // 若该 fd 曾以 view 登记，先清理 view 槽位
+  for (size_t i = 0; i < MAX_WS_VIEWS; ++i) {
+    if (g_wsViews[i].fd == fd) {
+      g_wsViews[i].fd = -1;
+    }
+  }
+
+  if (g_wsControlFd >= 0 && g_wsControlFd != fd) {
+    if (!force) {
+      xSemaphoreGive(g_wsLock);
+      return false;
+    }
+    preemptedFd = g_wsControlFd;
+  }
+
+  g_wsControlFd  = fd;
+  g_wsStateDirty = true;
+  xSemaphoreGive(g_wsLock);
+  return true;
+}
+
+void wsRegisterView(int fd, int& evictedFd) {
+  evictedFd = -1;
+  if (g_wsLock == nullptr || fd < 0) return;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+
+  for (size_t i = 0; i < MAX_WS_VIEWS; ++i) {
+    if (g_wsViews[i].fd == fd) {
+      xSemaphoreGive(g_wsLock);
+      return;
+    }
+  }
+  for (size_t i = 0; i < MAX_WS_VIEWS; ++i) {
+    if (g_wsViews[i].fd < 0) {
+      g_wsViews[i].fd      = fd;
+      g_wsViews[i].addedAt = board_now_ms();
+      g_wsStateDirty       = true;
+      xSemaphoreGive(g_wsLock);
+      return;
+    }
+  }
+
+  // 3 路 view 已满：仅淘汰最旧的 view，绝不触碰唯一 control 槽位
+  size_t oldest = 0;
+  for (size_t i = 1; i < MAX_WS_VIEWS; ++i) {
+    if (static_cast<int32_t>(g_wsViews[i].addedAt - g_wsViews[oldest].addedAt) < 0) {
+      oldest = i;
+    }
+  }
+  evictedFd                 = g_wsViews[oldest].fd;
+  g_wsViews[oldest].fd      = fd;
+  g_wsViews[oldest].addedAt = board_now_ms();
+  g_wsStateDirty            = true;
+  xSemaphoreGive(g_wsLock);
+}
+
+sucker::AccessRole wsRoleForFd(int fd) {
+  if (g_wsLock == nullptr || fd < 0) return sucker::AccessRole::ViewOnly;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  const bool isControl = (g_wsControlFd == fd);
+  xSemaphoreGive(g_wsLock);
+  return isControl ? sucker::AccessRole::Full : sucker::AccessRole::ViewOnly;
+}
+
+void onSessionClose(httpd_handle_t, int sockfd) {
+  wsRemoveClient(sockfd);
+  if (sockfd >= 0) {
+    close(sockfd);
+  }
 }
 
 esp_err_t handleWs(httpd_req_t* req) {
   const int fd = httpd_req_to_sockfd(req);
   if (req->method == HTTP_GET) {
-    wsTrackClient(fd);
-    // 刚连接后自动单播一帧全量状态（不喂看门狗）
+    bool wantControl = false;
+    bool force       = false;
+    char query[96]   = "";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+      char roleVal[16] = "";
+      if (httpd_query_key_value(query, "role", roleVal, sizeof(roleVal)) == ESP_OK && roleVal[0] != '\0') {
+        if (strcasecmp(roleVal, "control") == 0) {
+          wantControl = true;
+        } else if (strcasecmp(roleVal, "view") == 0) {
+          wantControl = false;
+        } else {
+          wsSendSyncText(req, "{\"err\":\"invalid_role\",\"detail\":\"role must be 'view' or 'control'\"}");
+          return ESP_FAIL;
+        }
+      }
+      char forceVal[16] = "";
+      if (httpd_query_key_value(query, "force", forceVal, sizeof(forceVal)) == ESP_OK) {
+        force = (strcmp(forceVal, "1") == 0 || strcasecmp(forceVal, "true") == 0);
+      }
+    }
+
+    if (wantControl) {
+      int preemptedFd = -1;
+      if (!wsRegisterControl(fd, force, preemptedFd)) {
+        wsSendSyncText(
+            req,
+            "{\"err\":\"control_busy\",\"detail\":\"use ?role=control&force=1 to take over\"}");
+        return ESP_FAIL;
+      }
+      if (preemptedFd >= 0) {
+        wsQueueSend(preemptedFd, "{\"ev\":\"control_preempted\"}", true);
+      }
+      wsSendSyncText(req, "{\"ev\":\"welcome\",\"role\":\"control\"}");
+    } else {
+      int evictedFd = -1;
+      wsRegisterView(fd, evictedFd);
+      if (evictedFd >= 0) {
+        wsQueueSend(evictedFd, "{\"ev\":\"view_evicted\"}", true);
+      }
+      wsSendSyncText(req, "{\"ev\":\"welcome\",\"role\":\"view\"}");
+    }
+
+    // 刚建连后自动单播一帧全量状态（不喂看门狗）
     char stateBuf[HTTP_REPLY_CAP];
-    if (dispatchRestSync("status", "{}", stateBuf, sizeof(stateBuf)) == 200) {
-      http_server_ws_send_one(fd, stateBuf);
+    if (dispatchRestSync("status", "{}", stateBuf, sizeof(stateBuf), sucker::AccessRole::Full) == 200) {
+      wsSendSyncText(req, stateBuf);
     }
     return ESP_OK;
   }
-
-  wsTrackClient(fd);
 
   httpd_ws_frame_t pkt = {};
   pkt.type             = HTTPD_WS_TYPE_TEXT;
@@ -457,12 +577,7 @@ esp_err_t handleWs(httpd_req_t* req) {
   }
   if (pkt.len >= sucker::SERIAL_LINE_BUF_LEN) {
     // 负载未读取；同步回复错误帧后返回 ESP_FAIL 主动关闭连接，避免未消费字节破坏后续 WS 帧边界
-    static constexpr char kTooLong[] = "{\"err\":\"line_too_long\"}";
-    httpd_ws_frame_t errFrame        = {};
-    errFrame.type                    = HTTPD_WS_TYPE_TEXT;
-    errFrame.payload                 = reinterpret_cast<uint8_t*>(const_cast<char*>(kTooLong));
-    errFrame.len                     = sizeof(kTooLong) - 1;
-    httpd_ws_send_frame(req, &errFrame);
+    wsSendSyncText(req, "{\"err\":\"line_too_long\"}");
     wsRemoveClient(fd);
     return ESP_FAIL;
   }
@@ -479,6 +594,7 @@ esp_err_t handleWs(httpd_req_t* req) {
   if (pkt.type == HTTPD_WS_TYPE_TEXT && g_cmdQueue != nullptr) {
     CmdRequest cmd;
     cmd.source = CmdSource::WebSocket;
+    cmd.role   = wsRoleForFd(fd);
     cmd.isRest = false;
     cmd.wsFd   = fd;
     strncpy(cmd.payload, payload, sizeof(cmd.payload) - 1);
@@ -518,16 +634,22 @@ void http_reply_ctx_release(HttpReplyCtx* ctx) {
 }
 
 bool http_server_start(QueueHandle_t cmdQueue) {
-  g_cmdQueue = cmdQueue;
-  g_wsLock   = xSemaphoreCreateMutex();
-  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
-    g_wsSlots[i].fd = -1;
+  g_cmdQueue     = cmdQueue;
+  g_wsLock       = xSemaphoreCreateMutex();
+  g_wsControlFd  = -1;
+  g_wsStateDirty = false;
+  for (size_t i = 0; i < MAX_WS_VIEWS; ++i) {
+    g_wsViews[i].fd = -1;
   }
 
   httpd_config_t cfg      = HTTPD_DEFAULT_CONFIG();
   cfg.max_uri_handlers    = 14;
-  cfg.max_open_sockets    = 7;
+  cfg.max_open_sockets    = 10;
   cfg.lru_purge_enable    = true;
+  cfg.keep_alive_enable   = true;
+  cfg.keep_alive_idle     = 5;
+  cfg.keep_alive_interval = 3;
+  cfg.keep_alive_count    = 3;
   cfg.uri_match_fn        = httpd_uri_match_wildcard;
   cfg.close_fn            = onSessionClose;
   cfg.stack_size          = 6144;
@@ -556,45 +678,56 @@ bool http_server_start(QueueHandle_t cmdQueue) {
 }
 
 void http_server_ws_send_one(int fd, const char* line) {
-  if (g_server == nullptr || fd < 0 || !line) return;
-  auto* msg = static_cast<WsAsyncMsg*>(malloc(sizeof(WsAsyncMsg)));
-  if (!msg) return;
-  msg->fd = fd;
-  strncpy(msg->data, line, sizeof(msg->data) - 1);
-  msg->data[sizeof(msg->data) - 1] = '\0';
-  msg->len                         = strlen(msg->data);
-  if (httpd_queue_work(g_server, wsAsyncSendWorker, msg) != ESP_OK) {
-    free(msg);
-  }
+  wsQueueSend(fd, line, false);
 }
 
 void http_server_ws_broadcast(const char* line) {
   if (g_server == nullptr || g_wsLock == nullptr || !line) return;
-  int fds[MAX_WS_CLIENTS];
+  int fds[MAX_WS_VIEWS + 1];
   size_t count = 0;
 
   xSemaphoreTake(g_wsLock, portMAX_DELAY);
-  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
-    if (g_wsSlots[i].fd >= 0) {
-      fds[count++] = g_wsSlots[i].fd;
+  if (g_wsControlFd >= 0) {
+    fds[count++] = g_wsControlFd;
+  }
+  for (size_t i = 0; i < MAX_WS_VIEWS; ++i) {
+    if (g_wsViews[i].fd >= 0) {
+      fds[count++] = g_wsViews[i].fd;
     }
   }
   xSemaphoreGive(g_wsLock);
 
   for (size_t i = 0; i < count; ++i) {
-    http_server_ws_send_one(fds[i], line);
+    wsQueueSend(fds[i], line, false);
   }
 }
 
-uint8_t http_server_ws_client_count() {
+bool http_server_has_ws_control() {
+  if (g_wsLock == nullptr) return false;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  const bool active = (g_wsControlFd >= 0);
+  xSemaphoreGive(g_wsLock);
+  return active;
+}
+
+uint8_t http_server_ws_view_count() {
   if (g_wsLock == nullptr) return 0;
   uint8_t count = 0;
   xSemaphoreTake(g_wsLock, portMAX_DELAY);
-  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
-    if (g_wsSlots[i].fd >= 0) ++count;
+  for (size_t i = 0; i < MAX_WS_VIEWS; ++i) {
+    if (g_wsViews[i].fd >= 0) ++count;
   }
   xSemaphoreGive(g_wsLock);
   return count;
+}
+
+bool http_server_consume_ws_dirty() {
+  if (g_wsLock == nullptr) return false;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  const bool dirty = g_wsStateDirty;
+  g_wsStateDirty   = false;
+  xSemaphoreGive(g_wsLock);
+  return dirty;
 }
 
 }  // namespace sucker_app

@@ -120,9 +120,9 @@ def http_call(
 
 
 def test_serial_seq(ser: serial.Serial) -> None:
-    print("== [1/5] USB 串口功能序列测试 ==")
+    print("== [1/6] USB 串口功能序列测试 ==")
     st = fetch_serial_state(ser)
-    assert st["fw"] == "sucker-3.0", f"固件版本异常: {st}"
+    assert st["fw"].startswith("sucker-3."), f"固件版本异常: {st}"
     assert isinstance(st["pump"], list) and len(st["pump"]) == 2
     assert isinstance(st["valve"], list) and len(st["valve"]) == 2
     assert st["sensor"] == {"present": False, "vacuum_kpa": None, "gripped": None}
@@ -159,7 +159,7 @@ def test_serial_seq(ser: serial.Serial) -> None:
 
 
 def test_serial_stress(ser: serial.Serial, rounds: int) -> None:
-    print(f"== [2/5] USB 串口看门狗回归压测 ({rounds} 轮) ==")
+    print(f"== [2/6] USB 串口看门狗回归压测 ({rounds} 轮) ==")
     send_serial_json(ser, {"cmd": "config", "watchdog_ms": 6000, "drop_ms": 200}, wait=0.25)
     hits = 0
     for i in range(rounds):
@@ -176,12 +176,14 @@ def test_serial_stress(ser: serial.Serial, rounds: int) -> None:
 
 
 def test_http_seq(host: str) -> None:
-    print(f"== [3/5] Wi-Fi HTTP REST 接口测试 ({host}) ==")
+    print(f"== [3/6] Wi-Fi HTTP REST 接口测试 ({host}) ==")
     code, hdrs, body = http_call(host, "OPTIONS", "/api/v1/pick")
     assert code == 204 and hdrs.get("access-control-allow-origin") == "*", (code, hdrs)
 
     code, _, body = http_call(host, "GET", "/")
-    assert code == 200 and json.loads(body)["fw"] == "sucker-3.0", (code, body)
+    root_info = json.loads(body)
+    assert code == 200 and root_info["fw"].startswith("sucker-3."), (code, body)
+    assert root_info.get("ws_control") == "/ws?role=control", root_info
 
     code, _, body = http_call(host, "GET", "/api/v1/status")
     assert code == 200 and json.loads(body)["ev"] == "state", (code, body)
@@ -207,14 +209,34 @@ def test_http_seq(host: str) -> None:
     print("✅ Wi-Fi HTTP REST 接口测试通过（含 15 次连续短连接无泄漏回归）")
 
 
+def _ws_recv_until(ws: Any, predicate: Any, timeout: float = 1.5) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    seen: list[dict[str, Any]] = []
+    ws.settimeout(0.35)
+    while time.monotonic() < deadline:
+        try:
+            raw = ws.recv()
+        except websocket.WebSocketTimeoutException:
+            continue
+        if not raw:
+            break
+        msg = json.loads(raw)
+        seen.append(msg)
+        if predicate(msg):
+            return msg
+    raise AssertionError(f"等待预期 WS 消息超时，已收到: {seen}")
+
+
 def test_ws_stress(host: str, rounds: int) -> None:
-    print(f"== [4/5] Wi-Fi WebSocket 双向压测 ({host}, {rounds} 轮) ==")
+    print(f"== [4/6] Wi-Fi WebSocket control 双向压测 ({host}, {rounds} 轮) ==")
     if websocket is None:
         raise RuntimeError("缺少 websocket-client，请使用 uv run 运行")
 
-    ws = websocket.create_connection(f"ws://{host}/ws", timeout=3.0)
+    ws = websocket.create_connection(f"ws://{host}/ws?role=control", timeout=3.0)
     try:
-        # 刚建连应自动收到一帧初始 state
+        # 刚建连应先收到 welcome(role=control) 与初始 state
+        welcome = json.loads(ws.recv())
+        assert welcome == {"ev": "welcome", "role": "control"}, welcome
         init_msg = json.loads(ws.recv())
         assert init_msg.get("ev") == "state", init_msg
 
@@ -263,11 +285,118 @@ def test_ws_stress(host: str, rounds: int) -> None:
         assert hits == 0, f"WS 压测看门狗误触发 {hits} 次"
     finally:
         ws.close()
+        time.sleep(0.25)
     print(f"✅ Wi-Fi WebSocket {rounds} 轮压测通过（0 次误触发）")
 
 
+def test_ws_roles(host: str) -> None:
+    print(f"== [5/6] WS control/view 角色隔离、3 路 view 上限与 HTTP 互斥测试 ({host}) ==")
+    if websocket is None:
+        raise RuntimeError("缺少 websocket-client，请使用 uv run 运行")
+
+    opened: list[Any] = []
+    try:
+        # 1. 默认 /ws（不带 role）必须是 view；禁止 pick/ping，但允许 status 与急停 stop
+        v1 = websocket.create_connection(f"ws://{host}/ws", timeout=3.0)
+        opened.append(v1)
+        assert json.loads(v1.recv()) == {"ev": "welcome", "role": "view"}
+        assert json.loads(v1.recv()).get("ev") == "state"
+
+        v1.send(json.dumps({"id": 1, "cmd": "pick", "ch": 1}))
+        err_pick = _ws_recv_until(v1, lambda m: m.get("id") == 1)
+        assert err_pick.get("err") == "readonly_role", err_pick
+
+        v1.send(json.dumps({"id": 2, "cmd": "ping"}))
+        err_ping = _ws_recv_until(v1, lambda m: m.get("id") == 2)
+        assert err_ping.get("err") == "readonly_role", err_ping
+
+        v1.send(json.dumps({"id": 3, "cmd": "stop"}))
+        ok_stop = _ws_recv_until(v1, lambda m: m.get("id") == 3)
+        assert ok_stop.get("ok") == "stop", ok_stop
+
+        # 2. 建立唯一 control 连接
+        ctrl = websocket.create_connection(f"ws://{host}/ws?role=control", timeout=3.0)
+        opened.append(ctrl)
+        assert json.loads(ctrl.recv()) == {"ev": "welcome", "role": "control"}
+        st_ctrl = json.loads(ctrl.recv())
+        assert st_ctrl["net"]["ws_control"] is True and st_ctrl["net"]["ws_views"] == 1, st_ctrl
+
+        # 3. 第二个 control（无 force=1）必须收到 control_busy 被拒绝
+        ctrl_dup = websocket.create_connection(f"ws://{host}/ws?role=control", timeout=3.0)
+        opened.append(ctrl_dup)
+        busy_msg = json.loads(ctrl_dup.recv())
+        assert busy_msg.get("err") == "control_busy", busy_msg
+        ctrl_dup.close()
+
+        # 4. control 在线时：HTTP pick/ping 返回 409 control_busy，但 status 和 stop 必须返回 200
+        ctrl.send(json.dumps({"id": 10, "cmd": "pick", "ch": 1, "ms": 0}))
+        ack10 = _ws_recv_until(ctrl, lambda m: m.get("id") == 10)
+        assert ack10.get("ok") == "pick", ack10
+
+        code, _, body = http_call(host, "POST", "/api/v1/pick", {"ch": 2})
+        assert code == 409 and json.loads(body).get("err") == "control_busy", (code, body)
+
+        code, _, body = http_call(host, "GET", "/api/v1/status")
+        st_http = json.loads(body)
+        assert code == 200 and st_http["pump"] == [1, 0] and st_http["net"]["ws_control"] is True, st_http
+
+        code, _, body = http_call(host, "POST", "/api/v1/stop", {})
+        assert code == 200 and json.loads(body).get("ok") == "stop", (code, body)
+
+        # 5. 验证最多 3 路 view：再开 v2、v3（达 3 路上限），再开 v4 时必须只淘汰最旧 v1，control 完好无损
+        v2 = websocket.create_connection(f"ws://{host}/ws?role=view", timeout=3.0)
+        opened.append(v2)
+        assert json.loads(v2.recv()) == {"ev": "welcome", "role": "view"}
+        json.loads(v2.recv())
+
+        v3 = websocket.create_connection(f"ws://{host}/ws?role=view", timeout=3.0)
+        opened.append(v3)
+        assert json.loads(v3.recv()) == {"ev": "welcome", "role": "view"}
+        st_v3 = json.loads(v3.recv())
+        assert st_v3["net"]["ws_views"] == 3 and st_v3["net"]["ws_control"] is True, st_v3
+
+        v4 = websocket.create_connection(f"ws://{host}/ws?role=view", timeout=3.0)
+        opened.append(v4)
+        assert json.loads(v4.recv()) == {"ev": "welcome", "role": "view"}
+        st_v4 = json.loads(v4.recv())
+        assert st_v4["net"]["ws_views"] == 3 and st_v4["net"]["ws_control"] is True, st_v4
+
+        # 旧 v1 应收到 view_evicted 通知
+        evicted = _ws_recv_until(v1, lambda m: m.get("ev") == "view_evicted", timeout=1.5)
+        assert evicted == {"ev": "view_evicted"}, evicted
+
+        # 确认原 control 未受影响，仍可正常发 ping
+        ctrl.send(json.dumps({"id": 11, "cmd": "ping"}))
+        ack11 = _ws_recv_until(ctrl, lambda m: m.get("id") == 11)
+        assert ack11.get("ok") == "ping", ack11
+
+        # 6. force=1 强行接管 control，旧 control 应收到 control_preempted
+        ctrl2 = websocket.create_connection(f"ws://{host}/ws?role=control&force=1", timeout=3.0)
+        opened.append(ctrl2)
+        assert json.loads(ctrl2.recv()) == {"ev": "welcome", "role": "control"}
+        json.loads(ctrl2.recv())
+        preempted = _ws_recv_until(ctrl, lambda m: m.get("ev") == "control_preempted", timeout=1.5)
+        assert preempted == {"ev": "control_preempted"}, preempted
+
+        # 7. 关闭 ctrl2 后，HTTP 写控制必须立即恢复 200 OK
+        ctrl2.close()
+        time.sleep(0.3)
+        code, _, body = http_call(host, "POST", "/api/v1/pick", {"ch": 1, "ms": 300})
+        assert code == 200 and json.loads(body).get("ok") == "pick", (code, body)
+        code, _, body = http_call(host, "POST", "/api/v1/stop", {})
+        assert code == 200, (code, body)
+    finally:
+        for sock in opened:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        time.sleep(0.25)
+    print("✅ WS control/view 角色隔离、3 路 view 淘汰与 HTTP 409 互斥测试全部通过")
+
+
 def test_watchdog_safety(ser: serial.Serial, host: str | None) -> None:
-    print("== [5/5] 真机看门狗安全与防伪喂狗实测 ==")
+    print("== [6/6] 真机看门狗安全与防伪喂狗实测 ==")
     send_serial_json(ser, {"cmd": "config", "watchdog_ms": 6000}, wait=0.25)
     before = fetch_serial_state(ser)
     up_before = int(before["up"])
@@ -300,14 +429,15 @@ def test_watchdog_safety(ser: serial.Serial, host: str | None) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Electronic-Sucker v3.0 硬件在环测试")
+    ap = argparse.ArgumentParser(description="Electronic-Sucker v3.1 硬件在环测试")
     ap.add_argument("--port", help="USB 串口路径（默认自动探测）")
     ap.add_argument("--host", help="设备 Wi-Fi IP 或 mDNS（默认从串口状态自动获取）")
-    ap.add_argument("--all", action="store_true", help="执行全套 USB + HTTP + WS + 看门狗安全实测")
+    ap.add_argument("--all", action="store_true", help="执行全套 USB + HTTP + WS + 角色互斥 + 看门狗安全实测")
     ap.add_argument("--serial-seq", action="store_true")
     ap.add_argument("--serial-stress", type=int, default=0, metavar="N")
     ap.add_argument("--http-seq", action="store_true")
     ap.add_argument("--ws-stress", type=int, default=0, metavar="N")
+    ap.add_argument("--ws-roles", action="store_true")
     ap.add_argument("--watchdog-safety", action="store_true")
     args = ap.parse_args()
 
@@ -316,6 +446,7 @@ def main() -> int:
         args.serial_stress = 40
         args.http_seq = True
         args.ws_stress = 40
+        args.ws_roles = True
         args.watchdog_safety = True
 
     need_serial = args.serial_seq or args.serial_stress > 0 or args.watchdog_safety or not args.host
@@ -351,6 +482,10 @@ def main() -> int:
             if not host:
                 raise RuntimeError("设备未连入 STA Wi-Fi，请传 --host")
             test_ws_stress(host, args.ws_stress)
+        if args.ws_roles:
+            if not host:
+                raise RuntimeError("设备未连入 STA Wi-Fi，请传 --host")
+            test_ws_roles(host)
         if args.watchdog_safety:
             assert ser is not None
             test_watchdog_safety(ser, host)

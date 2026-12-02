@@ -9,14 +9,23 @@ namespace sucker {
 
 using WriteLineFn = void (*)(const char* line, void* ctx);
 
+// 通道访问权限角色（用于 WS control/view 隔离与 HTTP 写互斥，不涉及认证）
+enum class AccessRole : uint8_t {
+  Full     = 0,  // USB / UART1 / WS control / 无 WS control 在线时的 HTTP
+  ViewOnly = 1,  // WS view：仅允许 status 与 stop（急停），拒绝一切写操作与 ping
+  HttpBusy = 2,  // WS control 在线时的 HTTP：仅允许 status 与 stop（急停），写操作返回 409
+};
+
 // 只读网络状态快照（由外层 NetManager 定期同步给 Protocol 用于序列化 state JSON）
 struct NetStatus {
-  char    mode[12] = "offline";  // "sta" | "ap" | "apsta" | "offline"
-  char    ssid[33] = "";
-  char    ip[16]   = "";
-  int8_t  rssi     = 0;
-  bool    hasRssi  = false;
-  char    mdns[48] = "";
+  char    mode[12]  = "offline";  // "sta" | "ap" | "apsta" | "offline"
+  char    ssid[33]  = "";
+  char    ip[16]    = "";
+  int8_t  rssi      = 0;
+  bool    hasRssi   = false;
+  char    mdns[48]  = "";
+  bool    wsControl = false;
+  uint8_t wsViews   = 0;
   uint8_t wsClients = 0;
 };
 
@@ -64,15 +73,20 @@ public:
 
   // 处理来自串口 / WebSocket 的单行命令（支持 JSON 与旧纯文本简写）
   // 回包单播给 replyFn（若为空则退化到 broadcastFn）；绝不因只读查询或畸形输入喂看门狗
-  void handleLine(const char* line, uint32_t now, WriteLineFn replyFn = nullptr, void* replyCtx = nullptr);
+  void handleLine(const char* line,
+                  uint32_t    now,
+                  WriteLineFn replyFn  = nullptr,
+                  void*       replyCtx = nullptr,
+                  AccessRole  role     = AccessRole::Full);
 
   // 处理来自 HTTP REST 的接口调用：cmdName 如 "pick"/"drop"/"stop"/"test"/"status"/"ping"/"config"/"wifi"
-  // jsonBody 可为空或 "{}"；返回 HTTP 建议状态码（200 / 400 / 404 / 503）
+  // jsonBody 可为空或 "{}"；返回 HTTP 建议状态码（200 / 400 / 403 / 404 / 409 / 503）
   int handleRest(const char* cmdName,
                  const char* jsonBody,
                  uint32_t    now,
                  WriteLineFn replyFn,
-                 void*       replyCtx);
+                 void*       replyCtx,
+                 AccessRole  role = AccessRole::Full);
 
   void emitErrorTo(WriteLineFn replyFn, void* replyCtx, const char* code, const char* detail = nullptr);
 
@@ -84,8 +98,13 @@ private:
                        const char* forcedCmd,
                        uint32_t    now,
                        WriteLineFn replyFn,
-                       void*       replyCtx);
-  void handleTextLine(const char* line, uint32_t now, WriteLineFn replyFn, void* replyCtx);
+                       void*       replyCtx,
+                       AccessRole  role);
+  void handleTextLine(const char* line,
+                      uint32_t    now,
+                      WriteLineFn replyFn,
+                      void*       replyCtx,
+                      AccessRole  role);
 
   Controller&   ctrl_;
   WriteLineFn   broadcastFn_;

@@ -93,6 +93,8 @@ uv run sucker monitor                                # 实时查看纯净 JSON �
 
 ### 4. 命令行与协议直连调试
 
+- **WebSocket 角色（80 端口）**：默认 `ws://<ip>/ws` 为只读 **`view`（最多 3 路，允许 `status` 与 `stop` 急停）**；操控请连 **`ws://<ip>/ws?role=control`**（唯一独占，加 `&force=1` 强行接管）。WS `control` 在线时，HTTP 写操作返回 `409 control_busy`（`status` 和 `stop` 永远放行）。
+
 ```bash
 # CLI（默认走 USB 串口；传 --host <IP 或 sucker-xxxx.local> 走 Wi-Fi HTTP）
 uv run sucker status

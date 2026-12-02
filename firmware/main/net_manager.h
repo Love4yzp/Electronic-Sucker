@@ -25,6 +25,6 @@ void net_manager_reset_wifi();
 bool net_manager_is_ap_active();
 
 // 导出当前网络状态快照
-void net_manager_get_status(sucker::NetStatus& out, uint8_t wsClients);
+void net_manager_get_status(sucker::NetStatus& out, bool wsControl, uint8_t wsViews);
 
 }  // namespace sucker_app

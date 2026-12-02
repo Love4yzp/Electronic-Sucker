@@ -104,7 +104,11 @@ firmware/
    - 有凭证但 10 s 连不上自动进 `AP+STA` 救援模式；**仅当 `ap_clients == 0` 且 `!ctrl.anyOutputActive()` 时**才每 30 s 后台重连 STA 或收敛回纯 STA，绝不在工作中踢线；
    - 长按 `BOOT` 键 3 s 先 `stop()` 全停泵阀，再写 NVS `cleared=1`（防止重启回退编译期默认 SSID）并拉起 AP 热点；
    - STA 连上后调用 `esp_wifi_set_ps(WIFI_PS_NONE)` 消除省电抖动。
-6. **并发限流与 Flash 写保护**：WebSocket 并发数按板型 Kconfig 限制（C3=2, C6=3, S3=4），满额淘汰最旧连接；NVS 写入前做值比对，未变更不擦写 Flash；私有默认 Wi-Fi 凭证仅通过 `.gitignore` 忽略的 `firmware/sdkconfig.local.defaults` 本地注入。
+6. **WS 角色隔离与并发限流 + Flash 写保护**：
+   - WebSocket 区分 **`control`（严格 1 路，支持 `?role=control&force=1` 抢占）** 与 **`view`（默认角色，锁定最多 3 路，允许 `status` 与 `stop` 急停，拒绝其余写命令与 `ping`）**；
+   - `view` 满 3 路时仅淘汰最旧 `view`，绝不淘汰 `control`；`esp_http_server` 开启 TCP Keepalive 自动回收断网僵尸连接；
+   - WS `control` 在线时，HTTP 写接口返回 `409 Conflict`（`GET /api/v1/status` 与 `POST /api/v1/stop` 永远放行）；
+   - NVS 写入前做值比对，未变更不擦写 Flash；私有默认 Wi-Fi 凭证仅通过 `.gitignore` 忽略的 `firmware/sdkconfig.local.defaults` 本地注入。
 
 ---
 

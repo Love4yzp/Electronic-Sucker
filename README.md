@@ -111,7 +111,7 @@ curl -s -X POST http://sucker-xxxx.local/api/v1/pick -d '{"ch":1,"ms":2000}'
 ## Safety Highlights
 
 - **Boot All-Off First**: PCA9685 all-16-channel hardware `FULL-OFF` runs before serial or Wi-Fi init.
-- **Watchdog & No Phantom Keepalive**: Minimum non-zero timeout is `6000 ms`. Read-only `status` queries and malformed lines **never** feed the watchdog — external monitoring dashboards cannot mask a crashed controller.
+- **Watchdog & Role Isolation**: Minimum non-zero watchdog is `6000 ms`; read-only `status` and malformed inputs **never** feed the watchdog. WebSocket enforces **1 exclusive `control`** (`ws://<ip>/ws?role=control`, `&force=1` to preempt) and **up to 3 read-only `view` clients** (default `/ws`; allows `status` and emergency `stop`), while HTTP write calls return `409` when WS `control` is active (`status` and `stop` always allowed).
 - **Single-Threaded I2C**: All channels enqueue into a FreeRTOS `cmdQueue` consumed exclusively by the high-priority `Control Task`.
 
 ---

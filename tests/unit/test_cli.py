@@ -62,7 +62,9 @@ SAMPLE_STATE = {
         "ip": "192.168.1.50",
         "rssi": -42,
         "mdns": "sucker-d6a8.local",
-        "ws_clients": 0,
+        "ws_control": True,
+        "ws_views": 2,
+        "ws_clients": 3,
     },
     "up": 12345,
 }

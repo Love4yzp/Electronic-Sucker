@@ -7,6 +7,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "sucker/config.h"
+#include "sucker/protocol.h"
 
 namespace sucker_app {
 
@@ -34,12 +35,13 @@ void          http_reply_ctx_release(HttpReplyCtx* ctx);
 // 所有通道向 Control Task 投递命令的统一消息体，保证 I2C / Controller 严格单线程访问。
 // 对于 HTTP 同步请求，caller 传入引用计数 httpCtx 并阻塞等待真实执行结果。
 struct CmdRequest {
-  CmdSource     source                             = CmdSource::Usb;
-  bool          isRest                             = false;
-  char          restCmd[16]                        = "";
-  char          payload[sucker::SERIAL_LINE_BUF_LEN] = "";
-  int           wsFd                               = -1;
-  HttpReplyCtx* httpCtx                            = nullptr;
+  CmdSource          source                             = CmdSource::Usb;
+  sucker::AccessRole role                               = sucker::AccessRole::Full;
+  bool               isRest                             = false;
+  char               restCmd[16]                        = "";
+  char               payload[sucker::SERIAL_LINE_BUF_LEN] = "";
+  int                wsFd                               = -1;
+  HttpReplyCtx*      httpCtx                            = nullptr;
 };
 
 }  // namespace sucker_app

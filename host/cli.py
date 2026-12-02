@@ -309,7 +309,8 @@ def _format_status(state: dict[str, Any], *, source: str) -> str:
     lines.append(
         f"网络状态 : mode={net.get('mode', '-')}, ssid={net.get('ssid', '-')}, "
         f"ip={net.get('ip', '-')}, rssi={net.get('rssi', '-')}, "
-        f"mdns={net.get('mdns', '-')}, ws_clients={net.get('ws_clients', 0)}"
+        f"mdns={net.get('mdns', '-')}, ws_control={net.get('ws_control', False)}, "
+        f"ws_views={net.get('ws_views', 0)}"
     )
     if sensor.get("present"):
         lines.append(

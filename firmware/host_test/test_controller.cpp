@@ -1029,6 +1029,141 @@ void test_consume_state_dirty_deduplication_across_zones() {
   ASSERT_FALSE(ctrl.consumeStateDirty(false));
 }
 
+void test_view_only_role_allows_status_and_stop_but_blocks_writes_and_watchdog_feed() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  LineCapture bcast;
+  LineCapture reply;
+  MockWifi wifi;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast, MockWifi::handle, &wifi);
+  ctrl.begin(0);
+  ctrl.setWatchdogMs(6000);
+
+  // Full 角色先吸取 Zone 1
+  proto.handleLine("{\"id\":1,\"cmd\":\"pick\",\"ch\":1,\"ms\":0}", 1000, LineCapture::write, &reply,
+                   sucker::AccessRole::Full);
+  ASSERT_TRUE(ctrl.pumpOn(0));
+
+  // ViewOnly 角色尝试各种写命令与 ping（JSON & 文本）-> 全部被拒绝且绝不喂狗
+  const char* blockedJson[] = {
+      "{\"id\":2,\"cmd\":\"pick\",\"ch\":2}",
+      "{\"id\":3,\"cmd\":\"drop\",\"ch\":1}",
+      "{\"id\":4,\"cmd\":\"test\",\"target\":\"P1\",\"ms\":500}",
+      "{\"id\":5,\"cmd\":\"ping\"}",
+      "{\"id\":6,\"cmd\":\"config\",\"drop_ms\":500}",
+      "{\"id\":7,\"cmd\":\"wifi\",\"action\":\"reset\"}",
+  };
+  uint32_t t = 2000;
+  for (const char* cmd : blockedJson) {
+    reply.clear();
+    proto.handleLine(cmd, t, LineCapture::write, &reply, sucker::AccessRole::ViewOnly);
+    ASSERT_TRUE(reply.hasSubstring("\"err\":\"readonly_role\""));
+    t += 500;
+  }
+  const char* blockedText[] = {"PICK", "DROP1 500", "PING", "TEST P1 500", "MODE digital",
+                               "SET drop_ms 500", "WIFI RESET"};
+  for (const char* cmd : blockedText) {
+    reply.clear();
+    proto.handleLine(cmd, t, LineCapture::write, &reply, sucker::AccessRole::ViewOnly);
+    ASSERT_TRUE(reply.hasSubstring("\"err\":\"readonly_role\""));
+    t += 150;
+  }
+  ASSERT_EQ_INT(0, wifi.calls);
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_FALSE(ctrl.pumpOn(1));
+
+  // ViewOnly 允许 status（且不喂狗）
+  reply.clear();
+  proto.handleLine("{\"cmd\":\"status\"}", 6500, LineCapture::write, &reply, sucker::AccessRole::ViewOnly);
+  ASSERT_TRUE(reply.hasSubstring("\"ev\":\"state\""));
+
+  // 因前述 ViewOnly 请求全部未喂狗，t=7001ms 看门狗必须准时触发
+  auto wd = ctrl.tick(7001);
+  ASSERT_TRUE(wd.watchdogTriggered);
+  ASSERT_FALSE(ctrl.anyOutputActive());
+
+  // ViewOnly 必须永远允许急停 stop（物理安全优先）
+  proto.handleLine("{\"cmd\":\"pick\",\"ch\":\"all\",\"ms\":0}", 8000, LineCapture::write, &reply,
+                   sucker::AccessRole::Full);
+  ASSERT_TRUE(ctrl.pumpOn(0) && ctrl.pumpOn(1));
+  reply.clear();
+  proto.handleLine("{\"id\":99,\"cmd\":\"stop\"}", 8100, LineCapture::write, &reply,
+                   sucker::AccessRole::ViewOnly);
+  ASSERT_TRUE(reply.hasSubstring("\"id\":99,\"ok\":\"stop\""));
+  ASSERT_FALSE(ctrl.anyOutputActive());
+
+  // 文本 STOP 同样允许
+  proto.handleLine("PICK", 8200, LineCapture::write, &reply, sucker::AccessRole::Full);
+  ASSERT_TRUE(ctrl.anyPumpOn());
+  reply.clear();
+  proto.handleLine("STOP", 8300, LineCapture::write, &reply, sucker::AccessRole::ViewOnly);
+  ASSERT_TRUE(reply.hasSubstring("\"ok\":\"stop\""));
+  ASSERT_FALSE(ctrl.anyOutputActive());
+}
+
+void test_http_busy_role_returns_409_except_status_stop_and_serializes_ws_roles() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  LineCapture bcast;
+  LineCapture reply;
+  MockWifi wifi;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast, MockWifi::handle, &wifi);
+  ctrl.begin(0);
+  ctrl.setWatchdogMs(6000);
+
+  sucker::NetStatus net;
+  snprintf(net.mode, sizeof(net.mode), "sta");
+  snprintf(net.ssid, sizeof(net.ssid), "Office");
+  snprintf(net.ip, sizeof(net.ip), "10.8.0.137");
+  net.wsControl = true;
+  net.wsViews   = 3;
+  net.wsClients = 4;
+  proto.setNetStatus(net);
+
+  // Full 角色吸取
+  ASSERT_EQ_INT(200, proto.handleRest("pick", "{\"ch\":1,\"ms\":0}", 1000, LineCapture::write, &reply,
+                                      sucker::AccessRole::Full));
+
+  // HttpBusy 写操作返回 409 control_busy，且不喂狗
+  reply.clear();
+  ASSERT_EQ_INT(409, proto.handleRest("pick", "{\"ch\":2}", 3000, LineCapture::write, &reply,
+                                      sucker::AccessRole::HttpBusy));
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"control_busy\""));
+
+  reply.clear();
+  ASSERT_EQ_INT(409, proto.handleRest("ping", "{}", 5000, LineCapture::write, &reply,
+                                      sucker::AccessRole::HttpBusy));
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"control_busy\""));
+
+  reply.clear();
+  ASSERT_EQ_INT(409, proto.handleRest("wifi", "{\"action\":\"reset\"}", 6000, LineCapture::write,
+                                      &reply, sucker::AccessRole::HttpBusy));
+  ASSERT_EQ_INT(0, wifi.calls);
+
+  // HttpBusy 未知命令依然返回 404
+  reply.clear();
+  ASSERT_EQ_INT(404, proto.handleRest("nope", "{}", 6100, LineCapture::write, &reply,
+                                      sucker::AccessRole::HttpBusy));
+
+  // HttpBusy 允许 status 并准确序列化 ws_control / ws_views / ws_clients
+  reply.clear();
+  ASSERT_EQ_INT(200, proto.handleRest("status", "{}", 6200, LineCapture::write, &reply,
+                                      sucker::AccessRole::HttpBusy));
+  ASSERT_TRUE(reply.hasSubstring("\"ws_control\":true,\"ws_views\":3,\"ws_clients\":4"));
+
+  // 未喂狗 -> t=7001 看门狗正常触发
+  ASSERT_TRUE(ctrl.tick(7001).watchdogTriggered);
+
+  // HttpBusy 急停 stop 永远返回 200 并停泵
+  ASSERT_EQ_INT(200, proto.handleRest("pick", "{\"ch\":\"all\",\"ms\":0}", 8000, LineCapture::write,
+                                      &reply, sucker::AccessRole::Full));
+  reply.clear();
+  ASSERT_EQ_INT(200, proto.handleRest("stop", "{}", 8100, LineCapture::write, &reply,
+                                      sucker::AccessRole::HttpBusy));
+  ASSERT_TRUE(reply.hasSubstring("\"ok\":\"stop\""));
+  ASSERT_FALSE(ctrl.anyOutputActive());
+}
+
 }  // namespace
 
 int main() {
@@ -1052,6 +1187,8 @@ int main() {
   RUN_TEST(test_json_boundaries_lengths_escapes_wifi_and_unknown_cmd);
   RUN_TEST(test_text_protocol_full_coverage_and_invalid_never_feed_watchdog);
   RUN_TEST(test_consume_state_dirty_deduplication_across_zones);
+  RUN_TEST(test_view_only_role_allows_status_and_stop_but_blocks_writes_and_watchdog_feed);
+  RUN_TEST(test_http_busy_role_returns_409_except_status_stop_and_serializes_ws_roles);
 
   printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
   return (g_failed == 0) ? 0 : 1;
