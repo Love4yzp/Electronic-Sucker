@@ -168,7 +168,7 @@
      - Serial.begin(115200) 并设置 Serial.setTxTimeoutMs(10)（防 USB 拔线阻塞主循环）
      - 打印 "READY"、"{"ev":"boot",...}"、状态 JSON
 
-② 启动桥接服务  ./scripts/run.sh（或 python3 host/bridge/bridge.py）
+② 启动桥接服务  ./scripts/run.sh（或 uv run host/bridge/bridge.py）
    - 扫描可用串口（优先 ttyACM / usbmodem / wchusbserial，支持 Linux / macOS / Windows）
    - 打开串口并握手：发送 "PING"，收到 "READY" 或 "PONG" 任一即视为就绪
    - 下发持久化配置：SET pick_ms / drop_ms / watchdog，再 MODE
@@ -529,7 +529,7 @@ if (watchdogMs > 0 && (pumpOn || valveOn) &&
     (long)(now - lastCmdAt) > (long)watchdogMs) { ... }
 ```
 
-**回归测试**：`python3 tests/hil/serial_test.py --stress 40`
+**回归测试**：`uv run tests/hil/serial_test.py --stress 40`
 连续 40 轮 PICK/DROP，精确统计 `{"ev":"watchdog"}` 出现次数，必须为 0。
 
 > 这类 bug 在手动使用时会表现为「偶尔失灵」，很容易被误判成接触不良或电源问题。
@@ -588,8 +588,8 @@ WATCHDOG_MARK = '"ev":"watchdog"'    # ✅ 对
 ### 10.0 无硬件单元测试 — `firmware/test/` 与 `tests/unit/test_bridge.py`
 
 ```bash
-pio test -d firmware -e native                    # C++ 状态机、互锁顺序、看门狗下溢与回绕
-python3 -m unittest discover -s tests/unit -v     # Python 桥接看门狗钳位、持久化、HTTP/SSE 接口
+uvx --from platformio pio test -d firmware -e native   # C++ 状态机、互锁顺序、看门狗下溢与回绕
+uv run -m unittest discover -s tests/unit -v           # Python 桥接看门狗钳位、持久化、HTTP/SSE 接口
 ```
 
 ### 10.1 固件层 — `tests/hil/serial_test.py`
@@ -597,9 +597,9 @@ python3 -m unittest discover -s tests/unit -v     # Python 桥接看门狗钳位
 不经过网页，直接和固件对话。
 
 ```bash
-python3 tests/hil/serial_test.py --seq        # 跑一遍完整动作序列
-python3 tests/hil/serial_test.py --stress 40  # 看门狗回归压测
-python3 tests/hil/serial_test.py STATUS PING  # 发指定命令
+uv run tests/hil/serial_test.py --seq        # 跑一遍完整动作序列
+uv run tests/hil/serial_test.py --stress 40  # 看门狗回归压测
+uv run tests/hil/serial_test.py STATUS PING  # 发指定命令
 ```
 
 实测结果：
@@ -650,12 +650,14 @@ python3 tests/hil/serial_test.py STATUS PING  # 发指定命令
 
 ## 11. 部署与使用
 
-### 11.1 单元测试与固件编译（PlatformIO）
+### 11.1 单元测试与固件编译（PlatformIO / uvx）
+
+Python 上位机与测试依赖统一由根目录 `pyproject.toml` + `uv.lock` 管理（通过 `uv sync` / `uv run` 自动同步）；PlatformIO 可用 `uvx --from platformio pio` 免安装执行或通过 `uv tool install platformio` 全局安装：
 
 ```bash
-pio test -d firmware -e native                    # 无硬件宿主机核心逻辑单测
-./scripts/flash.sh -e xiao_esp32c3 --build-only   # 仅编译 XIAO ESP32C3
-./scripts/flash.sh -e xiao_esp32s3 --build-only   # 仅编译 XIAO ESP32S3
+uvx --from platformio pio test -d firmware -e native   # 无硬件宿主机核心逻辑单测
+./scripts/flash.sh -e xiao_esp32c3 --build-only        # 仅编译 XIAO ESP32C3
+./scripts/flash.sh -e xiao_esp32s3 --build-only        # 仅编译 XIAO ESP32S3
 ```
 
 ### 11.2 烧录固件

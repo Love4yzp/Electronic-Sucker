@@ -13,21 +13,23 @@ XIAO ESP32 固件（`firmware/`，PlatformIO + Arduino 框架）→ I2C 驱动 G
 
 | 场景 | 命令 |
 |---|---|
-| 宿主机固件单测（无需硬件） | `pio test -d firmware -e native` |
-| 宿主机桥接单测（无需硬件） | `python3 -m unittest discover -s tests/unit -v` |
-| 编译固件（不上传） | `pio run -d firmware -e xiao_esp32c3 -e xiao_esp32s3`（或 `./scripts/flash.sh -e <env> --build-only`） |
+| 同步 Python 依赖（首次或依赖变动） | `uv sync`（直接 `uv run` 也会自动同步） |
+| 宿主机固件单测（无需硬件） | `uvx --from platformio pio test -d firmware -e native`（已安装 `pio` 时可直接 `pio test -d firmware -e native`） |
+| 宿主机桥接单测（无需硬件） | `uv run -m unittest discover -s tests/unit -v` |
+| 编译固件（不上传） | `uvx --from platformio pio run -d firmware -e xiao_esp32c3 -e xiao_esp32s3`（或 `./scripts/flash.sh -e <env> --build-only`） |
 | 编译并烧录 | `./scripts/flash.sh -e xiao_esp32c3 [-p /dev/ttyACM0]` |
-| Python 语法检查 | `python3 -m py_compile host/bridge/bridge.py tests/unit/test_bridge.py tests/hil/serial_test.py tests/e2e/ui_test.py` |
-| 固件层测试（需接板子） | `python3 tests/hil/serial_test.py --seq` |
-| 看门狗回归压测（需接板子） | `python3 tests/hil/serial_test.py --stress 40`，`"ev":"watchdog"` 次数必须为 0 |
-| 端到端（需服务已运行） | `python3 tests/e2e/ui_test.py` |
+| Python 语法检查 | `uv run -m py_compile host/bridge/bridge.py tests/unit/test_bridge.py tests/hil/serial_test.py tests/e2e/ui_test.py` |
+| 固件层测试（需接板子） | `uv run tests/hil/serial_test.py --seq` |
+| 看门狗回归压测（需接板子） | `uv run tests/hil/serial_test.py --stress 40`，`"ev":"watchdog"` 次数必须为 0 |
+| 端到端（需服务已运行） | `uv run tests/e2e/ui_test.py` |
 
-**任何行为改动后至少跑一遍 `pio test -d firmware -e native` + `python3 -m unittest discover -s tests/unit -v` + 固件编译；有硬件时再跑 `--stress 40` + `ui_test.py`**（[docs/architecture.md](docs/architecture.md) §12.3）。
+**任何行为改动后至少跑一遍 `uvx --from platformio pio test -d firmware -e native` + `uv run -m unittest discover -s tests/unit -v` + 固件编译；有硬件时再跑 `--stress 40` + `ui_test.py`**（[docs/architecture.md](docs/architecture.md) §12.3）。
 
 ## 规则表（每条规则必须有强制手段，只靠文档的规则等于没有）
 
 | 规则 | 强制手段 |
 |---|---|
+| Python 依赖与命令统一由 `uv` / `uvx` 管理，禁止直接用 `python3 -m` / `pip` | 根目录 `pyproject.toml` + `uv.lock` 为单一依赖源；`scripts/run.sh` 与 `scripts/flash.sh` 统一封装 `uv` / `uvx`；review 检查 |
 | 改行为必须同步 `docs/architecture.md` | review 检查；`docs/architecture.md` 页脚声明 |
 | 看门狗超时 ≥ 6000 ms（心跳 1500 ms 的 4 倍） | 桥接 `clamp_watchdog()` + 固件 `Controller::setWatchdogMs()` 双重钳位 + `native` / `tests/unit` 双端单测断言 |
 | 改通道映射 / I2C 地址只改 `firmware/include/config.h` | 改完后必须同步 `README.md` / `README_zh.md` 接线表、`docs/architecture.md` §2.1、`host/web/index.html` 接线说明（以 `config.h` 为准） |

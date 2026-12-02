@@ -38,9 +38,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if command -v pio >/dev/null 2>&1; then
+  PIO=(pio)
+elif command -v uvx >/dev/null 2>&1; then
+  PIO=(uvx --from platformio pio)
+else
+  echo "错误：未找到 pio 或 uvx。请先安装 uv (https://docs.astral.sh/uv/) 或执行: uv tool install platformio" >&2
+  exit 127
+fi
+
 if [[ "$BUILD_ONLY" -eq 1 ]]; then
   echo ">> 编译固件 (env: $ENV)"
-  pio run -d firmware -e "$ENV"
+  "${PIO[@]}" run -d firmware -e "$ENV"
   exit 0
 fi
 
@@ -49,7 +58,7 @@ ARGS=(-d firmware -e "$ENV" -t upload)
 if [[ -n "$PORT" ]]; then
   ARGS+=(--upload-port "$PORT")
 fi
-pio run "${ARGS[@]}"
+"${PIO[@]}" run "${ARGS[@]}"
 
 echo ">> 完成。可执行下面的命令验证固件："
-echo "   python3 tests/hil/serial_test.py --seq"
+echo "   uv run tests/hil/serial_test.py --seq"

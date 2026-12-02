@@ -413,7 +413,7 @@
       el.bannerText.innerHTML = '';
       el.bannerText.append(document.createTextNode(state.last_error + ' '));
       const c = document.createElement('code');
-      c.textContent = 'python3 host/bridge/bridge.py --list';
+      c.textContent = 'uv run host/bridge/bridge.py --list';
       el.bannerText.appendChild(c);
     }
   }

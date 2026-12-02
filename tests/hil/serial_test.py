@@ -3,11 +3,11 @@
 串口自测工具 —— 不经过网页，直接和固件对话，用来验证接线和固件是否正常。
 
 用法:
-    python3 tests/hil/serial_test.py                 # 只监听，看 READY / 状态上报
-    python3 tests/hil/serial_test.py STATUS PING     # 发指定命令
-    python3 tests/hil/serial_test.py --seq           # 跑一遍完整动作序列（吸取->放下->急停）
-    python3 tests/hil/serial_test.py --stress 40     # 看门狗回归压测
-    python3 tests/hil/serial_test.py --port /dev/ttyACM0 STATUS
+    uv run tests/hil/serial_test.py                 # 只监听，看 READY / 状态上报
+    uv run tests/hil/serial_test.py STATUS PING     # 发指定命令
+    uv run tests/hil/serial_test.py --seq           # 跑一遍完整动作序列（吸取->放下->急停）
+    uv run tests/hil/serial_test.py --stress 40     # 看门狗回归压测
+    uv run tests/hil/serial_test.py --port /dev/ttyACM0 STATUS
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import time
 try:
     import serial
 except ImportError:
-    print("缺少 pyserial，请先执行: python3 -m pip install pyserial", file=sys.stderr)
+    print("缺少 pyserial，请通过 uv 运行（会自动同步依赖）: uv run tests/hil/serial_test.py", file=sys.stderr)
     raise SystemExit(2)
 
 BAUD = 115200
