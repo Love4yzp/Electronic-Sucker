@@ -3,10 +3,11 @@
 串口自测工具 —— 不经过网页，直接和固件对话，用来验证接线和固件是否正常。
 
 用法:
-    python3 tools/serial_test.py                 # 只监听，看 READY / 状态上报
-    python3 tools/serial_test.py STATUS PING     # 发指定命令
-    python3 tools/serial_test.py --seq           # 跑一遍完整动作序列（吸取->放下->急停）
-    python3 tools/serial_test.py --port /dev/cu.wchusbserial1110 STATUS
+    python3 tests/hil/serial_test.py                 # 只监听，看 READY / 状态上报
+    python3 tests/hil/serial_test.py STATUS PING     # 发指定命令
+    python3 tests/hil/serial_test.py --seq           # 跑一遍完整动作序列（吸取->放下->急停）
+    python3 tests/hil/serial_test.py --stress 40     # 看门狗回归压测
+    python3 tests/hil/serial_test.py --port /dev/ttyACM0 STATUS
 """
 
 from __future__ import annotations
@@ -29,17 +30,17 @@ BLOCKLIST = ("Bluetooth", "debug-console", "wlan-debug")
 def find_port() -> str | None:
     found = []
     for pat in (
-        "/dev/cu.wchusbserial*",
-        "/dev/cu.usbmodem*",
-        "/dev/cu.usbserial*",
         "/dev/ttyACM*",
+        "/dev/cu.usbmodem*",
         "/dev/ttyUSB*",
+        "/dev/cu.wchusbserial*",
+        "/dev/cu.usbserial*",
     ):
         for p in sorted(glob.glob(pat)):
             if not any(b in p for b in BLOCKLIST) and p not in found:
                 found.append(p)
     for p in found:
-        if "wchusbserial" in p or "usbmodem" in p:
+        if "ttyACM" in p or "usbmodem" in p or "wchusbserial" in p:
             return p
     return found[0] if found else None
 
@@ -121,14 +122,16 @@ def main() -> int:
         ser = serial.Serial(port, BAUD, timeout=0.3, write_timeout=2)
     except (serial.SerialException, OSError) as e:
         print(f"打开失败: {e}", file=sys.stderr)
-        print("提示：Arduino IDE 的串口监视器如果开着会独占端口。", file=sys.stderr)
+        print("提示：检查串口监视器 / pio device monitor 是否占用端口，或用户是否在 uucp/dialout 组。", file=sys.stderr)
         return 2
 
     with ser:
-        print("等待开发板复位并上报 READY ...")
-        boot = drain(ser, 4.0)
-        if not any("READY" in l for l in boot):
-            print("!! 没有收到 READY —— 固件可能没跑起来，或串口被占用", file=sys.stderr)
+        print("握手：发 PING 并等待 READY / PONG ...")
+        ser.write(b"PING\n")
+        ser.flush()
+        boot = drain(ser, 2.5)
+        if not any(("READY" in l or l == "PONG") for l in boot):
+            print("!! 没有收到 READY/PONG —— 固件可能没跑起来，或串口被占用", file=sys.stderr)
 
         if args.stress:
             return run_stress(ser, args.stress)

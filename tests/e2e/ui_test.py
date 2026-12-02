@@ -3,16 +3,17 @@
 浏览器端到端测试 —— 用 Chrome DevTools Protocol 真实加载网页、真实点击按钮，
 再回读设备状态，验证「网页 -> 桥接服务 -> 串口 -> 固件」整条链路。
 
-前提：桥接服务已在运行（python3 bridge/bridge.py）。
+前提：桥接服务已在运行（python3 host/bridge/bridge.py 或 ./scripts/run.sh）。
 
 用法:
-    python3 tools/ui_test.py
+    python3 tests/e2e/ui_test.py
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -25,8 +26,23 @@ except ImportError:
     print("需要 websocket-client: python3 -m pip install websocket-client", file=sys.stderr)
     raise SystemExit(2)
 
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def find_chrome() -> str:
+    for cand in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ):
+        found = shutil.which(cand) if not os.path.isabs(cand) else (cand if os.path.isfile(cand) else None)
+        if found:
+            return found
+    return "chromium"
+
+
+CHROME = find_chrome()
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PAGE = "http://127.0.0.1:8787/"
 PROFILE = os.path.join(ROOT, ".chrome-uitest")
 CRASH = os.path.join(ROOT, ".chrome-crash")
