@@ -66,10 +66,10 @@ CH0+CH1 (P1+P2) = 吸盘（气泵）×2      CH2+CH3 (P3+P4) = 电磁阀 ×2
 
 **接完线后建议立刻逐路点动核对**（确认泵/阀没插反）：
 ```bash
-python3 tests/hil/serial_test.py "TEST P1 1500"   # 应只有 吸盘1 的气泵响（板丝印 P1）
-python3 tests/hil/serial_test.py "TEST P2 1500"   # 应只有 吸盘2 的气泵响（板丝印 P2）
-python3 tests/hil/serial_test.py "TEST V1 1500"   # 应只有 吸盘1 的电磁阀咔哒响（板丝印 P3）
-python3 tests/hil/serial_test.py "TEST V2 1500"   # 应只有 吸盘2 的电磁阀咔哒响（板丝印 P4）
+uv run tests/hil/serial_test.py "TEST P1 1500"   # 应只有 吸盘1 的气泵响（板丝印 P1）
+uv run tests/hil/serial_test.py "TEST P2 1500"   # 应只有 吸盘2 的气泵响（板丝印 P2）
+uv run tests/hil/serial_test.py "TEST V1 1500"   # 应只有 吸盘1 的电磁阀咔哒响（板丝印 P3）
+uv run tests/hil/serial_test.py "TEST V2 1500"   # 应只有 吸盘2 的电磁阀咔哒响（板丝印 P4）
 ```
 
 ### 控制原理
@@ -82,23 +82,26 @@ python3 tests/hil/serial_test.py "TEST V2 1500"   # 应只有 吸盘2 的电磁�
 
 ## 三、环境准备
 
-- **Python 3.10+**
-- **安装上位机依赖**：
+- **[uv](https://docs.astral.sh/uv/getting-started/installation/)（`uv` 与 `uvx`）**：统一管理 Python 3.10+、虚拟环境、项目依赖（[pyproject.toml](pyproject.toml) + [uv.lock](uv.lock)）与独立 CLI 工具，无需手动 `pip install`：
   ```bash
-  python3 -m pip install -r host/requirements.txt
-  # 可选：运行浏览器 E2E 测试需要 websocket-client
-  python3 -m pip install -r host/requirements-dev.txt
+  # 同步运行时与开发依赖（可选；直接运行 `uv run` 时也会自动同步）
+  uv sync
+  # 如仅需运行时依赖（不含 E2E 开发依赖）：
+  uv sync --no-dev
   ```
-- **安装 PlatformIO Core (`pio`)**（用于编译、烧录和运行 C++ 单元测试）：
+- **PlatformIO Core (`pio`)**（用于编译、烧录和运行 C++ 单元测试）：
   ```bash
-  python3 -m pip install platformio
+  # 方式一：免全局安装，按需用 uvx 直接执行
+  uvx --from platformio pio --version
+  # 方式二：作为隔离工具全局安装 `pio` 命令
+  uv tool install platformio
   ```
 - **Linux 串口权限**：确保当前用户属于 `dialout`（Debian/Ubuntu）或 `uucp`（Arch）组，加入后重新登录生效：
   ```bash
   sudo usermod -aG dialout "$USER"   # Debian / Ubuntu
   # 或：sudo usermod -aG uucp "$USER" # Arch Linux
   ```
-- **Windows 用户**：无需使用 `./scripts/*.sh`，直接运行对应的 `pio` 和 `python` 命令即可（见下文）。
+- **Windows 用户**：无需使用 `./scripts/*.sh`，直接运行对应的 `uv run` 与 `uvx --from platformio pio`（或 `pio`）命令即可（见下文）。
 
 ---
 
@@ -115,19 +118,19 @@ python3 tests/hil/serial_test.py "TEST V2 1500"   # 应只有 吸盘2 的电磁�
 
 ```bash
 # 1. 运行无硬件宿主机单元测试
-pio test -d firmware -e native
+uvx --from platformio pio test -d firmware -e native
 
-# 2. 仅编译（切换板型只需改 -e 参数）
+# 2. 仅编译（切换板型只需改 -e；flash.sh 会优先调用已安装的 pio，否则自动回退到 uvx）
 ./scripts/flash.sh -e xiao_esp32c3 --build-only
 ./scripts/flash.sh -e xiao_esp32s3 --build-only
 # Windows / 通用命令：
-pio run -d firmware -e xiao_esp32c3
+uvx --from platformio pio run -d firmware -e xiao_esp32c3
 
 # 3. 编译并烧录（自动探测串口，也可用 -p 指定）
 ./scripts/flash.sh -e xiao_esp32c3
 ./scripts/flash.sh -e xiao_esp32s3 -p /dev/ttyACM0
 # Windows / 通用命令：
-pio run -d firmware -e xiao_esp32c3 -t upload
+uvx --from platformio pio run -d firmware -e xiao_esp32c3 -t upload
 ```
 
 ---
@@ -137,7 +140,7 @@ pio run -d firmware -e xiao_esp32c3 -t upload
 ```bash
 ./scripts/run.sh --open      # 启动并自动打开浏览器
 # Windows / 通用命令：
-python3 host/bridge/bridge.py --open
+uv run host/bridge/bridge.py --open
 ```
 
 然后访问 **http://127.0.0.1:8787** 。`Ctrl+C` 停止（停止时会自动发送 `STOP` 关闭全部输出）。
@@ -145,10 +148,10 @@ python3 host/bridge/bridge.py --open
 常用参数：
 
 ```bash
-python3 host/bridge/bridge.py --list                          # 列出可用串口
-python3 host/bridge/bridge.py --port /dev/ttyACM0             # 手动指定串口（macOS: /dev/cu.usbmodem*，Windows: COM3）
-python3 host/bridge/bridge.py --http-port 8899                # 换端口
-python3 host/bridge/bridge.py --config ./my-settings.json     # 指定参数配置文件路径
+uv run host/bridge/bridge.py --list                          # 列出可用串口
+uv run host/bridge/bridge.py --port /dev/ttyACM0             # 手动指定串口（macOS: /dev/cu.usbmodem*，Windows: COM3）
+uv run host/bridge/bridge.py --http-port 8899                # 换端口
+uv run host/bridge/bridge.py --config ./my-settings.json     # 指定参数配置文件路径
 ```
 
 ---
@@ -208,15 +211,15 @@ python3 host/bridge/bridge.py --config ./my-settings.json     # 指定参数配�
 
 ```bash
 # 无硬件单元测试（固件核心 + Python 桥接服务）
-pio test -d firmware -e native
-python3 -m unittest discover -s tests/unit -v
+uvx --from platformio pio test -d firmware -e native
+uv run -m unittest discover -s tests/unit -v
 
 # 真机硬件在环（HIL）测试与看门狗压测
-python3 tests/hil/serial_test.py --seq
-python3 tests/hil/serial_test.py --stress 40
+uv run tests/hil/serial_test.py --seq
+uv run tests/hil/serial_test.py --stress 40
 
 # 浏览器端到端验证（需服务运行并连接硬件）
-python3 tests/e2e/ui_test.py
+uv run tests/e2e/ui_test.py
 ```
 
 ---
@@ -225,6 +228,8 @@ python3 tests/e2e/ui_test.py
 
 ```text
 Electronic-Sucker/
+├── pyproject.toml                  uv 项目与依赖定义（pyserial，dev: websocket-client）
+├── uv.lock                         锁定依赖版本，保证 `uv run` / `uv sync` 可复现
 ├── firmware/                       PlatformIO 固件工程（XIAO ESP32 + PCA9685）
 │   ├── platformio.ini              多板型 env（xiao_esp32c3 / xiao_esp32s3 / xiao_esp32c6 / native）
 │   ├── include/
@@ -236,8 +241,6 @@ Electronic-Sucker/
 │   │   └── pca9685_driver.h/.cpp   Grove PCA9685 I2C 驱动
 │   └── test/test_controller/       native 宿主机单元测试
 ├── host/
-│   ├── requirements.txt            运行时 Python 依赖（pyserial）
-│   ├── requirements-dev.txt        开发 / E2E 测试依赖（websocket-client）
 │   ├── bridge/bridge.py            串口桥接服务 + HTTP/SSE 接口
 │   └── web/index.html              控制网页（单文件，无构建步骤）
 ├── tests/
@@ -245,8 +248,8 @@ Electronic-Sucker/
 │   ├── hil/serial_test.py          真机串口自测与看门狗压测
 │   └── e2e/ui_test.py              Chrome 端到端界面测试
 ├── scripts/
-│   ├── flash.sh                    PlatformIO 编译 / 烧录脚本
-│   └── run.sh                      启动上位机服务
+│   ├── flash.sh                    PlatformIO 编译 / 烧录脚本（优先 `pio`，回退 `uvx`）
+│   └── run.sh                      启动上位机服务（`uv run`）
 ├── docs/
 │   └── architecture.md             架构设计、协议说明与缺陷全记录
 ├── README.md                       英文主文档

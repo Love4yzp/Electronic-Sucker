@@ -3,10 +3,10 @@
 浏览器端到端测试 —— 用 Chrome DevTools Protocol 真实加载网页、真实点击按钮，
 再回读设备状态，验证「网页 -> 桥接服务 -> 串口 -> 固件」整条链路。
 
-前提：桥接服务已在运行（python3 host/bridge/bridge.py 或 ./scripts/run.sh）。
+前提：桥接服务已在运行（uv run host/bridge/bridge.py 或 ./scripts/run.sh）。
 
 用法:
-    python3 tests/e2e/ui_test.py
+    uv run tests/e2e/ui_test.py
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import urllib.request
 try:
     import websocket
 except ImportError:
-    print("需要 websocket-client: python3 -m pip install websocket-client", file=sys.stderr)
+    print("需要 websocket-client，请通过 uv 运行（会自动同步 dev 依赖）: uv run tests/e2e/ui_test.py", file=sys.stderr)
     raise SystemExit(2)
 
 

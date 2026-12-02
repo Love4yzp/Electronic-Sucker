@@ -3,7 +3,7 @@
 Unit tests for host/bridge/bridge.py (no hardware required).
 
 Run:
-    python3 -m unittest discover -s tests/unit -v
+    uv run -m unittest discover -s tests/unit -v
 """
 
 from __future__ import annotations

@@ -7,10 +7,10 @@
 只依赖 Python 标准库 + pyserial，不需要 npm、不需要编译。
 
 用法:
-    python3 host/bridge/bridge.py                  # 自动找串口，监听 127.0.0.1:8787
-    python3 host/bridge/bridge.py --list           # 只列出候选串口
-    python3 host/bridge/bridge.py --port /dev/ttyACM0
-    python3 host/bridge/bridge.py --http-port 8787 --open
+    uv run host/bridge/bridge.py                  # 自动找串口，监听 127.0.0.1:8787
+    uv run host/bridge/bridge.py --list           # 只列出候选串口
+    uv run host/bridge/bridge.py --port /dev/ttyACM0
+    uv run host/bridge/bridge.py --http-port 8787 --open
 
 HTTP 接口（只绑定 127.0.0.1，局域网访问不到）:
     GET  /                      控制网页
@@ -41,7 +41,7 @@ try:
     import serial
     from serial.tools import list_ports
 except ImportError:  # pragma: no cover
-    print("缺少 pyserial，请先执行: python3 -m pip install pyserial", file=sys.stderr)
+    print("缺少 pyserial，请通过 uv 运行（会自动同步依赖）: uv run host/bridge/bridge.py", file=sys.stderr)
     raise SystemExit(2)
 
 HOST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

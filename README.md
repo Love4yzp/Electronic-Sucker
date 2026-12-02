@@ -64,10 +64,10 @@ CH0+CH1 (P1+P2) = Vacuum Pumps ×2      CH2+CH3 (P3+P4) = Solenoid Valves ×2
 
 **Verify Each Channel After Wiring** (listen to each actuator individually):
 ```bash
-python3 tests/hil/serial_test.py "TEST P1 1500"   # Cup #1 pump only (PCB P1)
-python3 tests/hil/serial_test.py "TEST P2 1500"   # Cup #2 pump only (PCB P2)
-python3 tests/hil/serial_test.py "TEST V1 1500"   # Cup #1 release valve click only (PCB P3)
-python3 tests/hil/serial_test.py "TEST V2 1500"   # Cup #2 release valve click only (PCB P4)
+uv run tests/hil/serial_test.py "TEST P1 1500"   # Cup #1 pump only (PCB P1)
+uv run tests/hil/serial_test.py "TEST P2 1500"   # Cup #2 pump only (PCB P2)
+uv run tests/hil/serial_test.py "TEST V1 1500"   # Cup #1 release valve click only (PCB P3)
+uv run tests/hil/serial_test.py "TEST V2 1500"   # Cup #2 release valve click only (PCB P4)
 ```
 
 ### Control Signal Principle
@@ -80,23 +80,26 @@ If your actuator driver is a simple two-wire switch (relay / MOSFET), switch **O
 
 ## Prerequisites
 
-- **Python 3.10+**
-- **Host dependencies**:
+- **[uv](https://docs.astral.sh/uv/getting-started/installation/) (`uv` & `uvx`)**: Manages Python 3.10+, virtual environments, project dependencies ([pyproject.toml](pyproject.toml) + [uv.lock](uv.lock)), and isolated CLI tools — no manual `pip install` needed.
   ```bash
-  python3 -m pip install -r host/requirements.txt
-  # Optional: for browser E2E tests (websocket-client)
-  python3 -m pip install -r host/requirements-dev.txt
+  # Sync runtime + dev dependencies (optional; `uv run` also auto-syncs on demand)
+  uv sync
+  # Runtime only (without E2E dev dependencies):
+  uv sync --no-dev
   ```
 - **PlatformIO Core (`pio`)** (for building/flashing firmware and running native C++ unit tests):
   ```bash
-  python3 -m pip install platformio
+  # Option A: run on demand without installing globally
+  uvx --from platformio pio --version
+  # Option B: install `pio` as an isolated uv tool
+  uv tool install platformio
   ```
 - **Linux serial permissions**: Make sure your user is in the `dialout` (Debian/Ubuntu) or `uucp` (Arch) group, then re-login:
   ```bash
   sudo usermod -aG dialout "$USER"   # Debian / Ubuntu
   # or: sudo usermod -aG uucp "$USER" # Arch Linux
   ```
-- **Windows users**: Instead of `./scripts/*.sh`, invoke `pio` and `python` directly (examples below).
+- **Windows users**: Instead of `./scripts/*.sh`, invoke `uv run` and `uvx --from platformio pio` (or `pio`) directly (examples below).
 
 ---
 
@@ -113,18 +116,18 @@ Pre-configured environments in [firmware/platformio.ini](firmware/platformio.ini
 
 ```bash
 # 1. Run hardware-free firmware unit tests
-pio test -d firmware -e native
+uvx --from platformio pio test -d firmware -e native
 
-# 2. Build only (switch board with -e)
+# 2. Build only (switch board with -e; flash.sh uses `pio` if installed, else `uvx --from platformio pio`)
 ./scripts/flash.sh -e xiao_esp32c3 --build-only
 # Windows / cross-platform equivalent:
-pio run -d firmware -e xiao_esp32c3
+uvx --from platformio pio run -d firmware -e xiao_esp32c3
 
 # 3. Build and flash (auto-detects serial port, or pass -p)
 ./scripts/flash.sh -e xiao_esp32c3
 ./scripts/flash.sh -e xiao_esp32s3 -p /dev/ttyACM0
-# Windows equivalent:
-pio run -d firmware -e xiao_esp32c3 -t upload
+# Windows / cross-platform equivalent:
+uvx --from platformio pio run -d firmware -e xiao_esp32c3 -t upload
 ```
 
 ---
@@ -134,7 +137,7 @@ pio run -d firmware -e xiao_esp32c3 -t upload
 ```bash
 ./scripts/run.sh --open
 # Windows / cross-platform equivalent:
-python3 host/bridge/bridge.py --open
+uv run host/bridge/bridge.py --open
 ```
 
 Open **http://127.0.0.1:8787** in your browser. Press `Ctrl+C` to stop (automatically sends `STOP` to shut off all channels before exiting).
@@ -142,10 +145,10 @@ Open **http://127.0.0.1:8787** in your browser. Press `Ctrl+C` to stop (automati
 Common flags:
 
 ```bash
-python3 host/bridge/bridge.py --list                          # List candidate serial ports
-python3 host/bridge/bridge.py --port /dev/ttyACM0             # Specify port (macOS: /dev/cu.usbmodem*, Windows: COM3)
-python3 host/bridge/bridge.py --http-port 8899                # Custom HTTP port
-python3 host/bridge/bridge.py --config ./my-settings.json     # Custom settings file path
+uv run host/bridge/bridge.py --list                          # List candidate serial ports
+uv run host/bridge/bridge.py --port /dev/ttyACM0             # Specify port (macOS: /dev/cu.usbmodem*, Windows: COM3)
+uv run host/bridge/bridge.py --http-port 8899                # Custom HTTP port
+uv run host/bridge/bridge.py --config ./my-settings.json     # Custom settings file path
 ```
 
 ---
@@ -203,15 +206,15 @@ Safety failsafes live in the **firmware**, never solely in the browser:
 
 ```bash
 # Hardware-free unit tests (firmware + host bridge)
-pio test -d firmware -e native
-python3 -m unittest discover -s tests/unit -v
+uvx --from platformio pio test -d firmware -e native
+uv run -m unittest discover -s tests/unit -v
 
 # Hardware-in-the-loop (HIL) serial sequence & watchdog stress regression
-python3 tests/hil/serial_test.py --seq
-python3 tests/hil/serial_test.py --stress 40
+uv run tests/hil/serial_test.py --seq
+uv run tests/hil/serial_test.py --stress 40
 
 # Browser end-to-end test (requires host bridge running with hardware connected)
-python3 tests/e2e/ui_test.py
+uv run tests/e2e/ui_test.py
 ```
 
 ---
@@ -220,6 +223,8 @@ python3 tests/e2e/ui_test.py
 
 ```text
 Electronic-Sucker/
+├── pyproject.toml                  uv project & dependency definition (pyserial, dev: websocket-client)
+├── uv.lock                         Locked dependency versions for reproducible `uv run` / `uv sync`
 ├── firmware/                       PlatformIO firmware (XIAO ESP32 + PCA9685)
 │   ├── platformio.ini              Environments: xiao_esp32c3 / xiao_esp32s3 / xiao_esp32c6 / native
 │   ├── include/
@@ -231,8 +236,6 @@ Electronic-Sucker/
 │   │   └── pca9685_driver.h/.cpp   Grove PCA9685 I2C driver
 │   └── test/test_controller/       Native host unit tests (Unity)
 ├── host/
-│   ├── requirements.txt            Runtime Python dependencies (pyserial)
-│   ├── requirements-dev.txt        Dev/E2E Python dependencies (websocket-client)
 │   ├── bridge/bridge.py            Serial bridge + HTTP/SSE server
 │   └── web/index.html              Single-file web UI (no build step)
 ├── tests/
@@ -240,8 +243,8 @@ Electronic-Sucker/
 │   ├── hil/serial_test.py          Hardware-in-the-loop serial & watchdog stress tests
 │   └── e2e/ui_test.py              Chrome CDP end-to-end UI tests
 ├── scripts/
-│   ├── flash.sh                    PlatformIO build & flash helper
-│   └── run.sh                      Host bridge launcher
+│   ├── flash.sh                    PlatformIO build & flash helper (`pio` / `uvx`)
+│   └── run.sh                      Host bridge launcher (`uv run`)
 ├── docs/
 │   └── architecture.md             Detailed architecture, protocol & defect records (ZH)
 ├── README.md                       English documentation
