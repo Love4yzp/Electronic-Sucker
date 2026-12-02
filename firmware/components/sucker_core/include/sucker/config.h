@@ -9,7 +9,7 @@
 
 namespace sucker {
 
-constexpr char FW_VERSION[] = "sucker-3.1";
+constexpr char FW_VERSION[] = "sucker-3.1.1";
 
 #ifndef BOARD_NAME
 #define BOARD_NAME "XIAO-ESP32"

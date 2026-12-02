@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "electronic-sucker"
-version = "3.1.0"
+version = "3.1.1"
 description = "Protocol-first ESP-IDF firmware and CLI for multi-zone electronic suction cups and solenoid valves (XIAO ESP32 + Grove PCA9685)"
 readme = "README.md"
 license = { file = "LICENSE" }

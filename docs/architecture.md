@@ -118,6 +118,7 @@ firmware/
 2. **测试断言误报**：状态报文自带 `"watchdog_ms"` 字段，断言看门狗触发必须精确匹配 `"ev":"watchdog"`。
 3. **`esp_http_server` 自定义 `close_fn` 导致 socket 泄漏**：在 `httpd_config_t` 设置自定义 `close_fn` 后，ESP-IDF 不再自动关闭底层 fd；回调内必须显式调用 `close(sockfd)`，否则连续 7 次 HTTP 短连接后耗尽连接池触发 `Connection reset by peer`（由 `tests/hil/device_test.py` 15 次连续短连接回归测试守卫）。
 4. **纯 ESP-IDF 下 XIAO UART0 控制台冲突**：XIAO C3/S3/C6 的 `D6/D7` 同时是默认 `UART0` 引脚；必须设 `CONFIG_ESP_CONSOLE_NONE=y` 避免启动日志同时污染 USB Serial/JTAG 与外接 `UART1`。
+5. **WebSocket 超长帧未排空 RX 缓冲触发 TCP RST**：当 `pkt.len >= SERIAL_LINE_BUF_LEN` 时，若未排空内核接收缓冲即发错并 `close(sockfd)`，LwIP 会发出 `RST` 冲掉刚发出的 `{"err":"line_too_long"}` 帧；必须先非阻塞 `recv(..., MSG_DONTWAIT)` 抽干残留字节，再发送错误帧与标准 WS Close `1009` 后断开（由 `tests/hil/device_test.py --ws-roles` 守卫）。
 
 ---
 
