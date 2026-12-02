@@ -81,6 +81,14 @@ public:
   bool            ready                                  = true;
   int             allOffCalls                            = 0;
 
+  struct EventLog {
+    enum class Kind { AllOff, SetMode, Write } kind;
+    uint8_t         ch   = 0;
+    bool            on   = false;
+    sucker::OutMode mode = sucker::OutMode::Servo;
+  };
+  std::vector<EventLog> events;
+
   struct WriteOp {
     uint8_t ch;
     bool    on;
@@ -92,13 +100,17 @@ public:
     return ready;
   }
 
-  void setMode(sucker::OutMode m) override { mode = m; }
+  void setMode(sucker::OutMode m) override {
+    mode = m;
+    events.push_back({EventLog::Kind::SetMode, 0, false, m});
+  }
 
   void writeChannel(uint8_t ch, bool on) override {
     if (ch < sucker::PCA9685_NUM_CHANNELS) {
       channels[ch] = on;
     }
     ops.push_back({ch, on});
+    events.push_back({EventLog::Kind::Write, ch, on, mode});
   }
 
   void allOff() override {
@@ -106,6 +118,7 @@ public:
     for (uint8_t i = 0; i < sucker::PCA9685_NUM_CHANNELS; ++i) {
       channels[i] = false;
     }
+    events.push_back({EventLog::Kind::AllOff, 0, false, mode});
   }
 
   void setStatusLed(bool on) override { led = on; }
@@ -518,6 +531,504 @@ void test_pca9685_prescale_calculation() {
   ASSERT_EQ_U32(255, sucker::calcPca9685Prescale(25000000UL, 0.0f));
 }
 
+void test_mode_switch_forces_all_outputs_and_test_off_before_switching() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  ctrl.begin(0);
+
+  // 1) Zone 1 吸取 + Zone 2 放气运行中，切换 servo -> digital：必须先 allOff() 再 setMode()
+  ASSERT_TRUE(ctrl.pick(0x01, 5000, true, 100));
+  ASSERT_TRUE(ctrl.drop(0x02, 5000, true, 120));
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_TRUE(ctrl.valveOn(1));
+  ASSERT_TRUE(drv.led);
+
+  drv.events.clear();
+  ctrl.setMode(sucker::OutMode::Digital, 200);
+  ASSERT_EQ_INT(static_cast<int>(sucker::OutMode::Digital), static_cast<int>(ctrl.outMode()));
+  ASSERT_EQ_INT(static_cast<int>(sucker::OutMode::Digital), static_cast<int>(drv.mode));
+  ASSERT_FALSE(ctrl.anyOutputActive());
+  ASSERT_FALSE(drv.led);
+  for (uint8_t i = 0; i < sucker::PCA9685_NUM_CHANNELS; ++i) {
+    ASSERT_FALSE(drv.channels[i]);
+  }
+
+  int firstAllOff  = -1;
+  int firstSetMode = -1;
+  for (size_t i = 0; i < drv.events.size(); ++i) {
+    if (drv.events[i].kind == MockDriver::EventLog::Kind::AllOff && firstAllOff < 0) {
+      firstAllOff = static_cast<int>(i);
+    }
+    if (drv.events[i].kind == MockDriver::EventLog::Kind::SetMode && firstSetMode < 0) {
+      firstSetMode = static_cast<int>(i);
+    }
+  }
+  ASSERT_TRUE(firstAllOff >= 0);
+  ASSERT_TRUE(firstSetMode >= 0);
+  ASSERT_TRUE(firstAllOff < firstSetMode);
+
+  // 原定时器已彻底清除，到期 tick 不应产生状态变化
+  auto r = ctrl.tick(6000);
+  ASSERT_FALSE(r.stateChanged);
+  ASSERT_FALSE(r.watchdogTriggered);
+
+  // 2) 单路点动测试期间切换 digital -> servo：也必须先清零取消测试再切模式
+  ctrl.testChannel(1, 0, 3000, 6100);  // V1 测试
+  ASSERT_TRUE(ctrl.testActive());
+  ASSERT_TRUE(drv.channels[sucker::CH_VALVE[0]]);
+
+  drv.events.clear();
+  ctrl.setMode(sucker::OutMode::Servo, 6200);
+  ASSERT_EQ_INT(static_cast<int>(sucker::OutMode::Servo), static_cast<int>(ctrl.outMode()));
+  ASSERT_FALSE(ctrl.testActive());
+  ASSERT_FALSE(ctrl.anyOutputActive());
+  ASSERT_FALSE(drv.channels[sucker::CH_VALVE[0]]);
+
+  firstAllOff  = -1;
+  firstSetMode = -1;
+  for (size_t i = 0; i < drv.events.size(); ++i) {
+    if (drv.events[i].kind == MockDriver::EventLog::Kind::AllOff && firstAllOff < 0) {
+      firstAllOff = static_cast<int>(i);
+    }
+    if (drv.events[i].kind == MockDriver::EventLog::Kind::SetMode && firstSetMode < 0) {
+      firstSetMode = static_cast<int>(i);
+    }
+  }
+  ASSERT_TRUE(firstAllOff >= 0 && firstSetMode >= 0 && firstAllOff < firstSetMode);
+}
+
+void test_pick_drop_stop_cleanly_cancel_active_test_channel() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  ctrl.begin(0);
+
+  // 1) test V2 期间收到 pick(Zone 1) -> V2 必须被拉关且 testActive 置 false
+  ctrl.testChannel(1, 1, 5000, 100);
+  ASSERT_TRUE(ctrl.testActive());
+  ASSERT_TRUE(drv.channels[sucker::CH_VALVE[1]]);
+
+  drv.ops.clear();
+  ASSERT_TRUE(ctrl.pick(0x01, 0, true, 200));
+  ASSERT_FALSE(ctrl.testActive());
+  ASSERT_FALSE(drv.channels[sucker::CH_VALVE[1]]);
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_TRUE(drv.channels[sucker::CH_PUMP[0]]);
+
+  // 2) test P2 期间收到 drop(Zone 1) -> P2 必须被拉关且 testActive 置 false
+  ctrl.testChannel(0, 1, 5000, 300);
+  ASSERT_TRUE(ctrl.testActive());
+  ASSERT_TRUE(drv.channels[sucker::CH_PUMP[1]]);
+
+  ASSERT_TRUE(ctrl.drop(0x01, 800, true, 400));
+  ASSERT_FALSE(ctrl.testActive());
+  ASSERT_FALSE(drv.channels[sucker::CH_PUMP[1]]);
+  ASSERT_TRUE(ctrl.valveOn(0));
+  ASSERT_TRUE(drv.channels[sucker::CH_VALVE[0]]);
+
+  // 3) test V1 期间收到 stop -> V1 必须被拉关且全通道安全关闭
+  ctrl.testChannel(1, 0, 5000, 500);
+  ASSERT_TRUE(ctrl.testActive());
+  ASSERT_TRUE(drv.channels[sucker::CH_VALVE[0]]);
+
+  ctrl.stop(600);
+  ASSERT_FALSE(ctrl.testActive());
+  ASSERT_FALSE(ctrl.anyOutputActive());
+  ASSERT_FALSE(drv.channels[sucker::CH_VALVE[0]]);
+}
+
+void test_watchdog_zero_disables_timeout_for_long_pick() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  ctrl.begin(0);
+
+  ASSERT_EQ_U32(0, ctrl.setWatchdogMs(0));
+  ASSERT_EQ_U32(0, ctrl.watchdogMs());
+
+  ASSERT_TRUE(ctrl.pick(sucker::ZONE_MASK_ALL, 0, true, 1000));
+  auto r1 = ctrl.tick(20000);
+  ASSERT_FALSE(r1.watchdogTriggered);
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_TRUE(ctrl.pumpOn(1));
+
+  auto r2 = ctrl.tick(600000);  // 10 分钟后仍保持吸取
+  ASSERT_FALSE(r2.watchdogTriggered);
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_TRUE(ctrl.pumpOn(1));
+}
+
+void test_emit_boot_driver_not_ready_and_system_events() {
+  MockDriver drv;
+  drv.ready = false;
+  sucker::Controller ctrl(drv);
+  LineCapture bcast;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast);
+  proto.setDeviceId("sucker-beef");
+  proto.setBoardName("XIAO-ESP32C3");
+
+  ASSERT_FALSE(ctrl.begin(10));
+  proto.emitBoot(25);
+
+  ASSERT_TRUE(bcast.hasSubstring("READY"));
+  ASSERT_TRUE(bcast.hasSubstring("\"ev\":\"boot\""));
+  ASSERT_TRUE(bcast.hasSubstring("\"err\":\"driver_not_ready\""));
+  ASSERT_TRUE(bcast.hasSubstring("\"ev\":\"state\""));
+  ASSERT_TRUE(bcast.hasSubstring("\"driver_ready\":false"));
+
+  // 精确事件标识："ev":"watchdog"
+  bcast.clear();
+  proto.emitWatchdog(500);
+  ASSERT_EQ_U32(2, static_cast<uint32_t>(bcast.lines.size()));
+  ASSERT_STR_EQ("{\"ev\":\"watchdog\"}", bcast.lines[0].c_str());
+  ASSERT_TRUE(bcast.lines[1].find("\"ev\":\"state\"") != std::string::npos);
+
+  // 精确事件标识："ev":"wifi_reset"
+  bcast.clear();
+  proto.emitWifiReset(600);
+  ASSERT_EQ_U32(2, static_cast<uint32_t>(bcast.lines.size()));
+  ASSERT_STR_EQ("{\"ev\":\"wifi_reset\"}", bcast.lines[0].c_str());
+  ASSERT_TRUE(bcast.lines[1].find("\"ev\":\"state\"") != std::string::npos);
+}
+
+void test_json_boundaries_lengths_escapes_wifi_and_unknown_cmd() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  LineCapture bcast;
+  LineCapture reply;
+  MockWifi wifi;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast, MockWifi::handle, &wifi);
+  ctrl.begin(0);
+  ctrl.setWatchdogMs(6000);
+
+  // 1) JSON 字符串超长 (>67 chars) 必须拒绝，绝不静默截断密码
+  std::string longPass(70, 'a');
+  std::string longBody = "{\"ssid\":\"NetA\",\"password\":\"" + longPass + "\"}";
+  reply.clear();
+  int code = proto.handleRest("wifi", longBody.c_str(), 100, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_json\""));
+  ASSERT_EQ_INT(0, wifi.calls);
+
+  // 2) 密码 65 字符（<68 但 >64 WPA2 上限）、SSID 33 字符（>32）、hostname 33 字符（>32）均必须拒绝不截断
+  std::string pass65(65, 'p');
+  std::string bodyPass65 = "{\"ssid\":\"NetA\",\"password\":\"" + pass65 + "\"}";
+  reply.clear();
+  code = proto.handleRest("wifi", bodyPass65.c_str(), 110, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+  ASSERT_EQ_INT(0, wifi.calls);
+
+  std::string ssid33(33, 's');
+  std::string bodySsid33 = "{\"ssid\":\"" + ssid33 + "\",\"password\":\"12345678\"}";
+  reply.clear();
+  code = proto.handleRest("wifi", bodySsid33.c_str(), 120, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+  ASSERT_EQ_INT(0, wifi.calls);
+
+  std::string host33(33, 'h');
+  std::string bodyHost33 = "{\"ssid\":\"NetA\",\"password\":\"12345678\",\"hostname\":\"" + host33 + "\"}";
+  reply.clear();
+  code = proto.handleRest("wifi", bodyHost33.c_str(), 130, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+  ASSERT_EQ_INT(0, wifi.calls);
+
+  // 边界合法：32 字符 SSID + 64 字符密码 + 32 字符 hostname 必须接受且完整透传
+  std::string ssid32(32, 'S');
+  std::string pass64(64, 'P');
+  std::string host32(32, 'H');
+  std::string bodyExact = "{\"ssid\":\"" + ssid32 + "\",\"password\":\"" + pass64 + "\",\"hostname\":\"" + host32 + "\"}";
+  reply.clear();
+  code = proto.handleRest("wifi", bodyExact.c_str(), 140, LineCapture::write, &reply);
+  ASSERT_EQ_INT(200, code);
+  ASSERT_EQ_INT(1, wifi.calls);
+  ASSERT_STR_EQ(ssid32.c_str(), wifi.lastCmd.ssid);
+  ASSERT_STR_EQ(pass64.c_str(), wifi.lastCmd.password);
+  ASSERT_STR_EQ(host32.c_str(), wifi.lastCmd.hostname);
+
+  // 3) 带转义字符（\" 与 \\）的 JSON 输入必须正确反转义
+  reply.clear();
+  code = proto.handleRest(
+      "wifi",
+      "{\"ssid\":\"Lab\\\"A\\\\B\",\"password\":\"p\\\"w\\\\1\"}",
+      150,
+      LineCapture::write,
+      &reply);
+  ASSERT_EQ_INT(200, code);
+  ASSERT_EQ_INT(2, wifi.calls);
+  ASSERT_STR_EQ("Lab\"A\\B", wifi.lastCmd.ssid);
+  ASSERT_STR_EQ("p\"w\\1", wifi.lastCmd.password);
+
+  // 4) 空 SSID 或缺失 SSID 拒绝
+  reply.clear();
+  code = proto.handleRest("wifi", "{\"ssid\":\"\"}", 160, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+  ASSERT_EQ_INT(2, wifi.calls);
+
+  reply.clear();
+  code = proto.handleRest("wifi", "{}", 170, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+  ASSERT_EQ_INT(2, wifi.calls);
+
+  // 5) Wi-Fi 回调失败返回 400
+  wifi.accept = false;
+  reply.clear();
+  code = proto.handleRest("wifi", "{\"ssid\":\"GoodNet\",\"password\":\"12345678\"}", 180, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"wifi_failed\""));
+  ASSERT_TRUE(reply.hasSubstring("mock rejected"));
+  ASSERT_EQ_INT(3, wifi.calls);
+
+  // 6) Wi-Fi 未挂载返回 503
+  sucker::Protocol protoNoWifi(ctrl, LineCapture::write, &bcast, nullptr, nullptr);
+  reply.clear();
+  code = protoNoWifi.handleRest("wifi", "{\"ssid\":\"GoodNet\"}", 190, LineCapture::write, &reply);
+  ASSERT_EQ_INT(503, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"wifi_unavailable\""));
+
+  // 7) 未知命令返回 404 且绝不喂狗
+  ASSERT_TRUE(ctrl.pick(0x01, 0, true, 1000));
+  reply.clear();
+  code = proto.handleRest("no_such_cmd", "{}", 5000, LineCapture::write, &reply);
+  ASSERT_EQ_INT(404, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"unknown_command\""));
+  auto r = ctrl.tick(7001);  // 距 t=1000 超过 6000ms，未知命令绝未喂狗
+  ASSERT_TRUE(r.watchdogTriggered);
+  ASSERT_FALSE(ctrl.anyOutputActive());
+
+  // 8) 严格整数解析：拒绝带空格/负号的字符串通道与 uint32 溢出
+  reply.clear();
+  code = proto.handleRest("pick", "{\"ch\":\" 1\"}", 8000, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_channel\""));
+
+  reply.clear();
+  code = proto.handleRest("pick", "{\"ch\":\" -1\"}", 8010, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_channel\""));
+
+  reply.clear();
+  code = proto.handleRest("pick", "{\"ms\":4294967296}", 8020, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+
+  reply.clear();
+  code = proto.handleRest("pick", "{\"ms\":99999999999999999999999}", 8030, LineCapture::write, &reply);
+  ASSERT_EQ_INT(400, code);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_json\""));
+
+  // 9) 最大字段长度 + 转义 SSID 时 emitState 不得截断 JSON
+  proto.setDeviceId("sucker-123456789012345678901234");
+  proto.setBoardName("XIAO-ESP32S3-EXTENDED-BOARDNAME");
+  sucker::NetStatus maxNet;
+  snprintf(maxNet.mode, sizeof(maxNet.mode), "apsta");
+  // 32 字节含引号/反斜杠 SSID，转义后占 64 字节
+  snprintf(maxNet.ssid, sizeof(maxNet.ssid), "\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\");
+  snprintf(maxNet.ip, sizeof(maxNet.ip), "255.255.255.255");
+  maxNet.hasRssi   = true;
+  maxNet.rssi      = -99;
+  snprintf(maxNet.mdns, sizeof(maxNet.mdns), "12345678901234567890123456789012.local");
+  maxNet.wsClients = 4;
+  proto.setNetStatus(maxNet);
+
+  bcast.clear();
+  proto.emitState(987654321U, true);
+  ASSERT_EQ_U32(1, static_cast<uint32_t>(bcast.lines.size()));
+  const std::string& stateLine = bcast.lines[0];
+  ASSERT_TRUE(stateLine.find("\"up\":987654321}") != std::string::npos);
+  ASSERT_TRUE(stateLine.back() == '}');
+}
+
+void test_text_protocol_full_coverage_and_invalid_never_feed_watchdog() {
+  MockDriver drv;
+  MockConfigStore store;
+  sucker::Controller ctrl(drv, &store);
+  LineCapture bcast;
+  LineCapture reply;
+  MockWifi wifi;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast, MockWifi::handle, &wifi);
+  ctrl.begin(0);
+  ctrl.setWatchdogMs(6000);
+
+  // PICK1 / PICK2 / DROP1 / DROP2
+  reply.clear();
+  proto.handleLine("PICK1 0", 100, LineCapture::write, &reply);
+  ASSERT_TRUE(reply.hasSubstring("{\"ok\":\"pick\"}"));
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_FALSE(ctrl.pumpOn(1));
+
+  reply.clear();
+  proto.handleLine("PICK2 500", 150, LineCapture::write, &reply);
+  ASSERT_TRUE(reply.hasSubstring("{\"ok\":\"pick\"}"));
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_TRUE(ctrl.pumpOn(1));
+
+  reply.clear();
+  proto.handleLine("DROP1 400", 200, LineCapture::write, &reply);
+  ASSERT_TRUE(reply.hasSubstring("{\"ok\":\"drop\"}"));
+  ASSERT_FALSE(ctrl.pumpOn(0));
+  ASSERT_TRUE(ctrl.valveOn(0));
+  ASSERT_TRUE(ctrl.pumpOn(1));
+
+  reply.clear();
+  proto.handleLine("DROP2 300", 250, LineCapture::write, &reply);
+  ASSERT_TRUE(reply.hasSubstring("{\"ok\":\"drop\"}"));
+  ASSERT_FALSE(ctrl.pumpOn(1));
+  ASSERT_TRUE(ctrl.valveOn(1));
+
+  // TEST 文本命令（含默认时长与自定义时长）
+  reply.clear();
+  proto.handleLine("TEST V2 1200", 300, LineCapture::write, &reply);
+  ASSERT_STR_EQ("{\"ok\":\"test\",\"target\":\"V2\",\"ms\":1200}", reply.lines[0].c_str());
+  ASSERT_TRUE(ctrl.testActive());
+  ASSERT_TRUE(drv.channels[sucker::CH_VALVE[1]]);
+
+  // MODE 文本命令（切模式必须强制关断测试通道）
+  reply.clear();
+  proto.handleLine("MODE digital", 350, LineCapture::write, &reply);
+  ASSERT_STR_EQ("{\"ok\":\"mode\"}", reply.lines[0].c_str());
+  ASSERT_EQ_INT(static_cast<int>(sucker::OutMode::Digital), static_cast<int>(ctrl.outMode()));
+  ASSERT_FALSE(ctrl.testActive());
+
+  reply.clear();
+  proto.handleLine("MODE servo", 360, LineCapture::write, &reply);
+  ASSERT_STR_EQ("{\"ok\":\"mode\"}", reply.lines[0].c_str());
+  ASSERT_EQ_INT(static_cast<int>(sucker::OutMode::Servo), static_cast<int>(ctrl.outMode()));
+
+  // SET pick_ms / drop_ms / watchdog / watchdog_ms
+  reply.clear();
+  proto.handleLine("SET pick_ms 1500", 400, LineCapture::write, &reply);
+  ASSERT_STR_EQ("{\"ok\":\"config\"}", reply.lines[0].c_str());
+  ASSERT_EQ_U32(1500, ctrl.pickMs());
+
+  reply.clear();
+  proto.handleLine("SET drop_ms 650", 410, LineCapture::write, &reply);
+  ASSERT_EQ_U32(650, ctrl.dropMs());
+
+  reply.clear();
+  proto.handleLine("SET watchdog 3000", 420, LineCapture::write, &reply);
+  ASSERT_EQ_U32(sucker::MIN_WATCHDOG_MS, ctrl.watchdogMs());
+
+  reply.clear();
+  proto.handleLine("SET watchdog_ms 9000", 430, LineCapture::write, &reply);
+  ASSERT_EQ_U32(9000, ctrl.watchdogMs());
+
+  // PING / STOP / OFF / HELP
+  reply.clear();
+  proto.handleLine("PING", 440, LineCapture::write, &reply);
+  ASSERT_STR_EQ("PONG", reply.lines[0].c_str());
+
+  reply.clear();
+  proto.handleLine("HELP", 450, LineCapture::write, &reply);
+  ASSERT_TRUE(reply.hasSubstring("PICK[1|2]"));
+
+  reply.clear();
+  proto.handleLine("OFF", 460, LineCapture::write, &reply);
+  ASSERT_STR_EQ("{\"ok\":\"stop\"}", reply.lines[0].c_str());
+
+  // 非法文本参数全部拒绝且绝不喂狗
+  ctrl.setWatchdogMs(6000);
+  proto.handleLine("PICK1 0", 1000, LineCapture::write, &reply);
+  ASSERT_TRUE(ctrl.pumpOn(0));
+
+  const char* invalidCmds[] = {
+      "PICK3 100",
+      "PICK0",
+      "PICK1 -10",
+      "PICK1 4294967296",
+      "DROP3 200",
+      "DROP2 abc",
+      "MODE pwm",
+      "MODE",
+      "SET pick_ms -5",
+      "SET pick_ms 4294967296",
+      "SET bad_key 100",
+      "SET pick_ms",
+      "TEST P9 500",
+      "TEST P1 -1",
+      "WIFI",
+      "HELP",
+      "UNKNOWN_TEXT_CMD",
+  };
+
+  uint32_t t = 2000;
+  for (const char* bad : invalidCmds) {
+    reply.clear();
+    proto.handleLine(bad, t, LineCapture::write, &reply);
+    ASSERT_EQ_U32(1, static_cast<uint32_t>(reply.lines.size()));
+    if (strcmp(bad, "HELP") != 0) {
+      ASSERT_TRUE(reply.hasSubstring("\"err\":"));
+    }
+    t += 250;
+  }
+
+  // 文本 WIFI 超长 SSID (>32) 与超长密码 (>64) 必须拒绝不截断且不喂狗
+  std::string longTextSsid = "WIFI " + std::string(33, 'x') + " pass1234";
+  reply.clear();
+  proto.handleLine(longTextSsid.c_str(), 6500, LineCapture::write, &reply);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+  ASSERT_EQ_INT(0, wifi.calls);
+
+  std::string longTextPass = "WIFI ValidNet " + std::string(65, 'y');
+  reply.clear();
+  proto.handleLine(longTextPass.c_str(), 6800, LineCapture::write, &reply);
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"invalid_param\""));
+  ASSERT_EQ_INT(0, wifi.calls);
+
+  // t=7001ms（距 t=1000 刚好超过 6000ms），上述所有非法文本命令均未喂狗，看门狗必须触发！
+  auto wd = ctrl.tick(7001);
+  ASSERT_TRUE(wd.watchdogTriggered);
+  ASSERT_FALSE(ctrl.anyOutputActive());
+}
+
+void test_consume_state_dirty_deduplication_across_zones() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  ctrl.begin(0);
+
+  // 初始 begin 后脏一次，再消费应返回 false
+  ASSERT_TRUE(ctrl.consumeStateDirty(false));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+
+  // force=true 即使不脏也返回 true
+  ASSERT_TRUE(ctrl.consumeStateDirty(true));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+
+  // 连续跨区多操作（Zone 1 pick + Zone 2 drop + setPickMs），只应合并为一次 consumeStateDirty(false) == true
+  ASSERT_TRUE(ctrl.pick(0x01, 500, true, 100));
+  ASSERT_TRUE(ctrl.drop(0x02, 800, true, 110));
+  ctrl.setPickMs(1200);
+  ASSERT_TRUE(ctrl.consumeStateDirty(false));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+
+  // 对已经开启的 Zone 1 再次无状态变化的重复 pick（仅续期），不应误置脏
+  ASSERT_TRUE(ctrl.pick(0x01, 500, true, 200));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+
+  // t=700 Zone 1 定时到期停泵 -> 置脏一次
+  auto r1 = ctrl.tick(700);
+  ASSERT_TRUE(r1.stateChanged);
+  ASSERT_TRUE(ctrl.consumeStateDirty(false));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+
+  // t=910 Zone 2 放气脉冲到期关阀 -> 置脏一次
+  auto r2 = ctrl.tick(910);
+  ASSERT_TRUE(r2.stateChanged);
+  ASSERT_TRUE(ctrl.consumeStateDirty(false));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+
+  // testChannel 开启与手动 stop 取消各自正确置脏去重
+  ctrl.testChannel(0, 0, 1000, 1000);
+  ASSERT_TRUE(ctrl.consumeStateDirty(false));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+
+  ctrl.stop(1100);
+  ASSERT_TRUE(ctrl.consumeStateDirty(false));
+  ASSERT_FALSE(ctrl.consumeStateDirty(false));
+}
+
 }  // namespace
 
 int main() {
@@ -534,6 +1045,13 @@ int main() {
   RUN_TEST(test_protocol_json_rest_text_and_escaping);
   RUN_TEST(test_sensor_fields_reserved_in_state_json);
   RUN_TEST(test_pca9685_prescale_calculation);
+  RUN_TEST(test_mode_switch_forces_all_outputs_and_test_off_before_switching);
+  RUN_TEST(test_pick_drop_stop_cleanly_cancel_active_test_channel);
+  RUN_TEST(test_watchdog_zero_disables_timeout_for_long_pick);
+  RUN_TEST(test_emit_boot_driver_not_ready_and_system_events);
+  RUN_TEST(test_json_boundaries_lengths_escapes_wifi_and_unknown_cmd);
+  RUN_TEST(test_text_protocol_full_coverage_and_invalid_never_feed_watchdog);
+  RUN_TEST(test_consume_state_dirty_deduplication_across_zones);
 
   printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
   return (g_failed == 0) ? 0 : 1;

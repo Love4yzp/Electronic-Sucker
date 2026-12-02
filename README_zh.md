@@ -1,8 +1,8 @@
 <div align="center">
 
-# 电子吸盘浏览器控制器 (Electronic Sucker)
+# Electronic Sucker（智能真空末端执行器固件）
 
-**基于 Seeed Studio XIAO ESP32 + Grove PCA9685 的开源双路电子吸盘与电磁阀控制器**
+**基于 Seeed Studio XIAO ESP32 + Grove PCA9685 的纯 ESP-IDF、协议优先多区电子吸盘与电磁阀固件**
 
 [English](README.md) · [简体中文](README_zh.md)
 
@@ -10,22 +10,20 @@
 
 ---
 
-用无构建网页或 115200 文本串口协议控制双路电子吸盘（气泵）与放气电磁阀——可独立桌面使用，也可作为 **[reBot Arm (reBot-DevArm)](https://github.com/Seeed-Projects/reBot-DevArm)** 等开源机械臂的末端吸盘控制模块。
+直接通过 **USB-CDC**、**板载 UART (`D6/D7`)**、**Wi-Fi WebSocket** 或 **Wi-Fi HTTP REST** 控制双区（可扩展至 8 区）真空吸盘与放气电磁阀——**无宿主机桥接进程、无语言绑定 SDK、无内置控制面板**。可直接作为 **[reBot Arm](https://github.com/Seeed-Projects/reBot-DevArm)**、`reCamera`、PLC 或任意自动化脚本的独立末端执行器。
 
-> 📘 架构设计、协议细节、设计决策与缺陷记录见 **[docs/architecture.md](docs/architecture.md)**。
+> 📘 上下游对接协议规范：**[docs/protocol.md](docs/protocol.md)**  
+> 🏗️ 固件架构、FreeRTOS 并发模型与安全防线：**[docs/architecture.md](docs/architecture.md)**
 
 ```text
-浏览器网页 (http://127.0.0.1:8787)      host/web/index.html
-      │  HTTP + SSE
+任意上位机（机械臂 / reCamera / PLC / 脚本 / 自建监控页）
+      │  USB-CDC · 板载 UART1 (D6/D7) · Wi-Fi WebSocket (/ws) · HTTP REST (/api/v1/*)
       ▼
-Python 桥接服务                         host/bridge/bridge.py
-      │  USB-CDC 串口 115200，文本行协议
+XIAO ESP32 固件（原生 ESP-IDF v5.5+）                firmware/
+      │  I2C 400kHz (0x7F，25 MHz EXTCLK) → Grove 16-Channel PWM Driver (PCA9685)
+      │  50 Hz 舵机式 PWM（544 us = 关，2400 us = 开）或数字满占空比开关
       ▼
-XIAO ESP32 固件 (PlatformIO)            firmware/
-      │  I2C (0x7F，25 MHz EXTCLK) → Grove 16-Channel PWM Driver (PCA9685)
-      │  50 Hz 舵机式 PWM（544 us = 关，2400 us = 开）
-      ▼
-CH0+CH1 (P1+P2) = 吸盘（气泵）×2      CH2+CH3 (P3+P4) = 电磁阀 ×2
+Zone 1：CH0(P1) 气泵1 · CH2(P3) 电磁阀1     Zone 2：CH1(P2) 气泵2 · CH3(P4) 电磁阀2
 ```
 
 ---
@@ -34,170 +32,96 @@ CH0+CH1 (P1+P2) = 吸盘（气泵）×2      CH2+CH3 (P3+P4) = 电磁阀 ×2
 
 | 部件 | 型号 / 链接 | 说明 |
 |---|---|---|
-| **主控板** | [Seeed Studio XIAO ESP32 家族](https://wiki.seeedstudio.com/SeeedStudio_XIAO_Series_Introduction/) | 支持 `xiao_esp32c3`（默认）、`xiao_esp32s3`、`xiao_esp32c6` |
-| **PWM 驱动板** | [Grove - 16-Channel PWM Driver (PCA9685)](https://www.seeedstudio.com/Grove-16-Channel-PWM-Driver-PCA9685.html)（[Wiki](https://wiki.seeedstudio.com/Grove-16-Channel_PWM_Driver-PCA9685/)） | Grove I2C，出厂默认地址 `0x7F`，板载 25 MHz `EXTCLK` 晶振 |
-| **执行器** | 吸盘（气泵）×2 + 放气电磁阀 ×2 | 支持 50 Hz 舵机 PWM（`servo`）或满占空比开关（`digital`） |
-| **外部电源** | 独立直流电源（常见 300 mA ~ 1 A+） | **必须与 XIAO / PCA9685 共地**，严禁从开发板或 USB 取电 |
-| **机械臂（可选）** | [reBot Arm (reBot-DevArm)](https://github.com/Seeed-Projects/reBot-DevArm) | 可直接搭配作为末端电子吸盘控制器 |
+| **主控板** | [Seeed Studio XIAO ESP32 系列](https://wiki.seeedstudio.com/SeeedStudio_XIAO_Series_Introduction/) | 统一 ESP-IDF v5.5+：`esp32s3`（推荐主力）、`esp32c3`、`esp32c6` |
+| **PWM 驱动板** | [Grove - 16-Channel PWM Driver (PCA9685)](https://www.seeedstudio.com/Grove-16-Channel-PWM-Driver-PCA9685.html) | Grove I2C，默认地址 `0x7F`，板载 25 MHz `EXTCLK` 晶振 |
+| **执行器** | 吸盘（气泵）×2 + 放气电磁阀 ×2 | 支持 50 Hz 舵机 PWM（`servo`）或开关电平（`digital`） |
+| **外部电源** | 独立直流电源（300 mA ~ 1 A+） | **必须与主控共地**，严禁从 XIAO 或 USB 给气泵/电磁阀供电 |
+
+> **无线天线提醒**：`XIAO ESP32C3` 与 `XIAO ESP32S3` 使用 Wi-Fi 时**必须接上外置 U.FL 贴片天线**；`XIAO ESP32C6` 固件启动时自动初始化板载陶瓷天线 RF 开关（`GPIO3/GPIO14`）。
 
 ---
 
 ## 二、接线
 
-1. **I2C**：通过 Grove I2C（`SDA` / `SCL` / `3V3` / `GND`，XIAO ESP32C3/S3 对应 `D4/D5`）直连。模块默认地址为 `0x7F` 且带 25 MHz `EXTCLK` 晶振（通用无晶振 `0x40` 模块请修改 [firmware/include/config.h](firmware/include/config.h) 或传编译宏 `-DPCA9685_I2C_ADDR=0x40 -DPCA9685_USE_EXTCLK=0`）。
-2. **通道映射**（单一配置源：[firmware/include/config.h](firmware/include/config.h)；板载丝印 `P1~P16` 对应软件通道 `CH0~CH15`）：
+1. **I2C**：XIAO ESP32 通过 Grove I2C（`D4/D5`，即 `SDA`/`SCL`/`3V3`/`GND`）连接 Grove PCA9685。
+2. **可选板载 UART1（有线直连 `reCamera` 等主控）**：`D6 (TX)` / `D7 (RX，已开内部上拉)` / `GND`，`115200 8N1`。
+3. **PCA9685 通道映射**（单一配置源：[firmware/components/sucker_core/include/sucker/config.h](firmware/components/sucker_core/include/sucker/config.h)）：
 
-| 软件通道（板载丝印） | 接到 | 信号（`servo` 模式） |
-|---|---|---|
-| **CH0（`P1`）** | 吸盘 1 — **吸（气泵 1）** | `2400 us` = 吸，`544 us` = 停 |
-| **CH1（`P2`）** | 吸盘 2 — **吸（气泵 2）** | 与 `CH0` 同步 |
-| **CH2（`P3`）** | 吸盘 1 — **放（电磁阀 1）** | `2400 us` = 放气，`544 us` = 关 |
-| **CH3（`P4`）** | 吸盘 2 — **放（电磁阀 2）** | 与 `CH2` 同步 |
-| **GND** | 外部电源负极 | **必须共地** |
+| 软件通道（丝印） | 分区 | 接到 | `servo` 信号 |
+|---|---|---|---|
+| **CH0（`P1`）** | Zone 1 | 吸盘 1 — **气泵 1** | `2400 us` = 吸，`544 us` = 停 |
+| **CH1（`P2`）** | Zone 2 | 吸盘 2 — **气泵 2** | `2400 us` = 吸，`544 us` = 停 |
+| **CH2（`P3`）** | Zone 1 | 吸盘 1 — **电磁阀 1** | `2400 us` = 放气，`544 us` = 关 |
+| **CH3（`P4`）** | Zone 2 | 吸盘 2 — **电磁阀 2** | `2400 us` = 放气，`544 us` = 关 |
+| **GND** | 公共 | 外部电源负极 | **必须共地** |
 
-> **接线防踩坑（按「吸 / 放」分组，不要按「吸盘 1 / 2」成对插）**：两路气泵插 **`P1 + P2`**，两路电磁阀插 **`P3 + P4`**。若把电磁阀插进 `P2`，点「吸取」时会同时抽气和漏气。
->
-> **3 针排针与供电**：靠板边 `P1~P16` = **PWM 信号**、中间 = `5V`（蓝色 `Power In` 外接电源）、靠内 = `GND`。若执行器自带供电，只接 **信号 + GND**，不要把两路 5V 并在一起；严禁从 XIAO 或 USB 取电。
-
-接完线后建议逐路点动核对：
+接完线后逐路点动核对：
 
 ```bash
-uv run sucker jog P1 1500   # 吸盘 1 气泵
-uv run sucker jog P2 1500   # 吸盘 2 气泵
-uv run sucker jog V1 1500   # 吸盘 1 电磁阀
-uv run sucker jog V2 1500   # 吸盘 2 电磁阀
+uv run sucker jog P1 1500
+uv run sucker jog P2 1500
+uv run sucker jog V1 1500
+uv run sucker jog V2 1500
 ```
 
 ---
 
 ## 三、快速开始
 
-项目提供跨平台统一 CLI `sucker`（Linux / macOS / Windows 通用）；仓库内直接用 `uv run sucker ...`，如需全局命令可执行一次 `uv tool install -e .`。
-
 ### 1. 环境准备
+- 安装 **[ESP-IDF v5.5+](https://docs.espressif.com/projects/esp-idf/zh_CN/stable/esp32/get-started/)**（设置 `IDF_PATH` 或安装于 `~/esp/esp-idf-v5.5.4`）。
+- 安装 **[uv](https://docs.astral.sh/uv/getting-started/installation/)** 运行 `sucker` CLI 与测试。
+- *（可选）本地默认 Wi-Fi 凭证*：复制 [firmware/sdkconfig.local.defaults.example](firmware/sdkconfig.local.defaults.example) 为 `firmware/sdkconfig.local.defaults`（已在 `.gitignore` 忽略，绝不入库）。
 
-- 安装 **[uv](https://docs.astral.sh/uv/getting-started/installation/)**（自动管理 Python 依赖，并通过 `uvx` 按需运行 PlatformIO）。
-- **Linux 串口权限**：将当前用户加入串口组后重新登录：
-  ```bash
-  sudo usermod -aG dialout "$USER"   # Debian / Ubuntu
-  # sudo usermod -aG uucp "$USER"    # Arch Linux
-  ```
-
-### 2. 编译、烧录与串口监视
-
-[firmware/platformio.ini](firmware/platformio.ini) 支持 `-e` 切换板型：`xiao_esp32c3`（默认）、`xiao_esp32s3`、`xiao_esp32c6`。
+### 2. 编译与烧录固件
 
 ```bash
-uv run sucker build                      # 仅编译（默认 xiao_esp32c3）
-uv run sucker flash                      # 编译并烧录，自动探测串口
-uv run sucker flash -e xiao_esp32s3      # 指定板型（-p 可指定串口）
-uv run sucker monitor                    # 打开 115200 串口监视器（Ctrl+C 退出）
+uv run sucker build -t esp32s3                       # 编译 XIAO ESP32S3（默认）
+uv run sucker build -t esp32c3 -t esp32s3 -t esp32c6 # 一次编译全系三个板型
+uv run sucker flash -t esp32c3 [-p /dev/ttyACM0]     # 编译并烧录
+uv run sucker monitor                                # 实时查看纯净 JSON 协议流
 ```
 
-### 3. 启动 Web 服务与查看状态
+### 3. 三种 Wi-Fi 配网方式
+1. **AP 热点配网（`192.168.4.1`）**：未配网或开机 10 秒连不上路由器时，自动开启 `Sucker-<MAC后4位>`，手机连上打开 `http://192.168.4.1`（支持 Captive Portal 弹窗）保存 SSID 与密码。
+2. **长按板载 `BOOT` 键 3 秒**：立即急停全部泵阀、清空 NVS Wi-Fi 凭证并切入 AP 配网热点。
+3. **有线串口直配**：
+   ```bash
+   uv run sucker wifi "MyRouterSSID" "MyPassword" --hostname sucker-01
+   uv run sucker wifi --reset
+   ```
+
+### 4. 命令行与协议直连调试
 
 ```bash
-uv run sucker web --open                 # 前台启动 Web 桥接（默认开放局域网/NetBird，--no-lan 仅本机）
+# CLI（默认走 USB 串口；传 --host <IP 或 sucker-xxxx.local> 走 Wi-Fi HTTP）
+uv run sucker status
+uv run sucker status --host 10.8.0.137 --json
+uv run sucker pick 0 --ch 1 --host 10.8.0.137    # 仅 Zone 1 持续吸取
+uv run sucker drop 800 --ch 1 --host 10.8.0.137  # 仅 Zone 1 放气 800 ms
+uv run sucker stop --host 10.8.0.137
+
+# 直接用 curl 对接开放 REST API
+curl -s http://sucker-xxxx.local/api/v1/status
+curl -s -X POST http://sucker-xxxx.local/api/v1/pick -d '{"ch":1,"ms":2000}'
 ```
-
-浏览器打开 **http://127.0.0.1:8787**（`Ctrl+C` 停止并自动关闭全部输出）。常用控制台命令：
-
-```bash
-uv run sucker ports                      # 列出候选串口
-uv run sucker status                     # 查看吸盘/电磁阀/连接状态（优先走 Web API，否则直连串口）
-uv run sucker status --watch             # 持续刷新状态（Ctrl+C 退出）
-uv run sucker pick / drop / stop         # 终端快捷吸取 / 放下 / 急停
-uv run sucker --help                     # 查看全部子命令与参数
-```
-
-- **网页快捷键**：`空格` 吸取、`回车` 放下、`Esc` 急停。
 
 ---
 
-## 四、安全机制
-
-- **上电与退出清零**：固件在初始化串口前即把 PCA9685 全部 16 路置为硬件关断；`Ctrl+C` 退出服务前会自动下发 `STOP`。
-- **看门狗保护**：桥接服务每 1.5 秒发送心跳，主机断连或崩溃时固件在超时后自主全关（非 `0` 下限 `6000` ms）。
-- **独立供电**：气泵与电磁阀必须使用独立直流电源并与主控共地。
-
----
-
-## 五、串口协议
-
-`115200 8N1`，`\n` 结尾，不区分大小写，返回单行 JSON。
-
-| 命令 | 说明 |
-|---|---|
-| `PICK [ms]` | 两路气泵开启；`ms > 0` 到点自动关，缺省用 `pick_ms`（`0` = 保持到 `DROP`） |
-| `DROP [ms]` | 关泵并脉冲开启两路电磁阀放料 |
-| `STOP` / `OFF` | 全部通道立即关闭 |
-| `TEST P1\|P2\|V1\|V2 [ms]` | 单路点动核对接线（上限 `10000` ms） |
-| `SET pick_ms N` | 设置吸取保持时长（`0` = 保持到 `DROP`） |
-| `SET drop_ms N` | 设置放气脉冲时长（默认 `800` ms） |
-| `SET watchdog N` | 设置看门狗超时（`0` = 关闭，`1..5999` 自动抬到 `6000`） |
-| `MODE servo\|digital` | 切换输出模式 |
-| `STATUS` | 返回当前状态 JSON |
-| `PING` | 心跳，回复 `PONG` |
-
----
-
-## 六、测试
+## 四、测试与验证
 
 ```bash
-# 无硬件单元测试（固件 + Python 桥接）
-uvx --from platformio pio test -d firmware -e native
+# 无硬件单元测试（纯 C++17 sucker_core + Python CLI）
+uv run sucker test-core
 uv run -m unittest discover -s tests/unit -v
 
-# 真机串口与看门狗压测
-uv run tests/hil/serial_test.py --seq
-uv run tests/hil/serial_test.py --stress 40
-
-# 浏览器端到端验证（需服务运行并连接硬件）
-uv run tests/e2e/ui_test.py
+# 真机全链路 HIL 压测（USB 40 轮 + HTTP 15 连发无泄漏 + WS 40 轮 + 看门狗防伪喂狗实测）
+uv run tests/hil/device_test.py --all
 ```
 
 ---
 
-## 七、目录结构
+## 维护与许可
 
-```text
-Electronic-Sucker/
-├── pyproject.toml                  uv 项目与依赖配置
-├── uv.lock                         锁定依赖版本
-├── firmware/                       PlatformIO 固件工程（XIAO ESP32 + PCA9685）
-│   ├── platformio.ini              环境：xiao_esp32c3 / xiao_esp32s3 / xiao_esp32c6 / native
-│   ├── include/
-│   │   ├── config.h                I2C 地址、脉宽、通道映射与默认参数
-│   │   └── output_driver.h         输出驱动抽象接口
-│   ├── lib/sucker_core/            纯 C++ 状态机、看门狗与串口协议
-│   ├── src/
-│   │   ├── main.cpp                USB-CDC 主循环
-│   │   └── pca9685_driver.h/.cpp   PCA9685 I2C 驱动
-│   └── test/test_controller/       native 单元测试
-├── host/
-│   ├── cli.py                      Typer 跨平台统一控制台入口（sucker）
-│   ├── bridge/bridge.py            串口桥接服务 + HTTP/SSE 接口
-│   └── web/index.html              单文件控制网页
-├── tests/
-│   ├── unit/test_bridge.py         桥接服务单元测试
-│   ├── unit/test_cli.py            CLI 单元测试
-│   ├── hil/serial_test.py          真机串口与看门狗压测
-│   └── e2e/ui_test.py              浏览器端到端测试
-├── docs/
-│   └── architecture.md             架构设计、协议说明与缺陷记录
-├── README.md
-├── README_zh.md
-└── LICENSE
-```
-
----
-
-## 维护与贡献
-
-- **所属团队**：Seeed Solution
-- **维护者 (Maintainer)**：[@love4yzp](https://github.com/love4yzp)
-- **贡献者 (Contributors)**：[@love4yzp](https://github.com/love4yzp)、[@Allenkzl](https://github.com/Allenkzl)、[@suharvest](https://github.com/suharvest)
-
-## 许可
-
-[MIT License](LICENSE) © 2026 Seeed Studio (Seeed Solution)
+- **所属团队**：Seeed Solution · **维护者**：[@love4yzp](https://github.com/love4yzp)
+- [MIT License](LICENSE) © 2026 Seeed Studio (Seeed Solution)

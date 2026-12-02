@@ -10,9 +10,9 @@
 namespace sucker_app {
 namespace {
 
-TaskHandle_t  g_dnsTask = nullptr;
-volatile bool g_running = false;
-int           g_sock    = -1;
+volatile bool g_running    = false;
+volatile bool g_taskActive = false;
+int           g_sock       = -1;
 
 // 极简 DNS A 记录应答：把请求包原样回填，附加一个指向 192.168.4.1 的回答段
 int buildDnsReply(const uint8_t* req, int reqLen, uint8_t* resp, int respCap) {
@@ -68,8 +68,8 @@ int buildDnsReply(const uint8_t* req, int reqLen, uint8_t* resp, int respCap) {
 void dnsTask(void*) {
   int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s < 0) {
-    g_dnsTask = nullptr;
-    g_running = false;
+    g_running    = false;
+    g_taskActive = false;
     vTaskDelete(nullptr);
     return;
   }
@@ -86,8 +86,8 @@ void dnsTask(void*) {
   addr.sin_addr.s_addr    = htonl(INADDR_ANY);
   if (bind(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
     close(s);
-    g_dnsTask = nullptr;
-    g_running = false;
+    g_running    = false;
+    g_taskActive = false;
     vTaskDelete(nullptr);
     return;
   }
@@ -110,27 +110,28 @@ void dnsTask(void*) {
   }
 
   close(s);
-  g_sock    = -1;
-  g_dnsTask = nullptr;
+  g_sock       = -1;
+  g_taskActive = false;
   vTaskDelete(nullptr);
 }
 
 }  // namespace
 
 void captive_dns_start() {
-  if (g_running || g_dnsTask != nullptr) return;
-  g_running = true;
-  if (xTaskCreate(dnsTask, "captive_dns", 3072, nullptr, 3, &g_dnsTask) != pdPASS) {
-    g_running = false;
-    g_dnsTask = nullptr;
+  if (g_running || g_taskActive) return;
+  g_running    = true;
+  g_taskActive = true;
+  if (xTaskCreate(dnsTask, "captive_dns", 3072, nullptr, 3, nullptr) != pdPASS) {
+    g_running    = false;
+    g_taskActive = false;
   }
 }
 
 void captive_dns_stop() {
-  if (!g_running) return;
+  if (!g_running && !g_taskActive) return;
   g_running = false;
   // 等待任务最多 400 ms 优雅释放 socket
-  for (int i = 0; i < 20 && g_dnsTask != nullptr; ++i) {
+  for (int i = 0; i < 20 && g_taskActive; ++i) {
     vTaskDelay(pdMS_TO_TICKS(20));
   }
 }

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "board.h"
 #include "esp_http_server.h"
@@ -16,12 +17,11 @@ namespace sucker_app {
 namespace {
 
 constexpr size_t MAX_WS_CLIENTS   = CONFIG_SUCKER_WS_MAX_CLIENTS;
-constexpr size_t MAX_HTTP_BODY    = sucker::SERIAL_LINE_BUF_LEN - 1;
-constexpr size_t HTTP_REPLY_CAP   = 640;
 
 httpd_handle_t    g_server        = nullptr;
 QueueHandle_t     g_cmdQueue      = nullptr;
 SemaphoreHandle_t g_wsLock        = nullptr;
+portMUX_TYPE      g_httpCtxMux    = portMUX_INITIALIZER_UNLOCKED;
 
 struct WsSlot {
   int      fd      = -1;
@@ -82,18 +82,16 @@ int dispatchRestSync(const char* cmdName, const char* body, char* replyBuf, size
     return 503;
   }
 
-  StaticSemaphore_t semMem;
-  SemaphoreHandle_t sem = xSemaphoreCreateBinaryStatic(&semMem);
-  int httpStatus        = 500;
-  replyBuf[0]           = '\0';
+  HttpReplyCtx* ctx = http_reply_ctx_create();
+  if (ctx == nullptr) {
+    snprintf(replyBuf, replyCap, "{\"err\":\"out_of_memory\"}");
+    return 503;
+  }
 
   CmdRequest req;
-  req.source     = CmdSource::Http;
-  req.isRest     = true;
-  req.replyBuf   = replyBuf;
-  req.replyCap   = replyCap;
-  req.httpStatus = &httpStatus;
-  req.replySem   = sem;
+  req.source  = CmdSource::Http;
+  req.isRest  = true;
+  req.httpCtx = ctx;
   strncpy(req.restCmd, cmdName, sizeof(req.restCmd) - 1);
   req.restCmd[sizeof(req.restCmd) - 1] = '\0';
   if (body) {
@@ -102,14 +100,24 @@ int dispatchRestSync(const char* cmdName, const char* body, char* replyBuf, size
   }
 
   if (xQueueSend(g_cmdQueue, &req, pdMS_TO_TICKS(100)) != pdTRUE) {
+    // Control Task 未持有引用，释放两端引用并立即回收
+    vSemaphoreDelete(ctx->sem);
+    free(ctx);
     snprintf(replyBuf, replyCap, "{\"err\":\"queue_full\"}");
     return 503;
   }
 
-  if (xSemaphoreTake(sem, pdMS_TO_TICKS(500)) != pdTRUE) {
+  int httpStatus = 503;
+  if (xSemaphoreTake(ctx->sem, pdMS_TO_TICKS(500)) == pdTRUE) {
+    httpStatus = ctx->httpStatus;
+    strncpy(replyBuf, ctx->replyBuf, replyCap - 1);
+    replyBuf[replyCap - 1] = '\0';
+  } else {
     snprintf(replyBuf, replyCap, "{\"err\":\"timeout\"}");
-    return 503;
+    httpStatus = 503;
   }
+
+  http_reply_ctx_release(ctx);
   return httpStatus;
 }
 
@@ -167,12 +175,20 @@ esp_err_t handleApiPost(httpd_req_t* req) {
     cmdName[i++] = *p++;
   }
   cmdName[i] = '\0';
+  if (i == 0 || (*p != '\0' && *p != '?')) {
+    setHttpStatus(req, 404);
+    return httpd_resp_sendstr(req, "{\"err\":\"unknown_command\"}");
+  }
 
   char body[sucker::SERIAL_LINE_BUF_LEN];
   const int rc = readHttpBody(req, body, sizeof(body));
-  if (rc < 0) {
+  if (rc == -1) {
     setHttpStatus(req, 400);
     return httpd_resp_sendstr(req, "{\"err\":\"body_too_large\"}");
+  }
+  if (rc < 0) {
+    setHttpStatus(req, 400);
+    return httpd_resp_sendstr(req, "{\"err\":\"read_failed\"}");
   }
 
   char reply[HTTP_REPLY_CAP];
@@ -190,36 +206,44 @@ int hexVal(char c) {
   return -1;
 }
 
-void urlDecode(const char* src, size_t srcLen, char* dst, size_t dstCap) {
+bool urlDecode(const char* src, size_t srcLen, char* dst, size_t dstCap) {
+  if (!dst || dstCap == 0) return false;
   size_t out = 0;
-  for (size_t i = 0; i < srcLen && out + 1 < dstCap; ++i) {
+  for (size_t i = 0; i < srcLen; ++i) {
+    char decoded = src[i];
     if (src[i] == '+') {
-      dst[out++] = ' ';
+      decoded = ' ';
     } else if (src[i] == '%' && i + 2 < srcLen) {
       const int hi = hexVal(src[i + 1]);
       const int lo = hexVal(src[i + 2]);
       if (hi >= 0 && lo >= 0) {
-        dst[out++] = static_cast<char>((hi << 4) | lo);
+        decoded = static_cast<char>((hi << 4) | lo);
         i += 2;
-      } else {
-        dst[out++] = src[i];
       }
-    } else {
-      dst[out++] = src[i];
     }
+    if (out + 1 >= dstCap) {
+      dst[0] = '\0';
+      return false;  // 拒绝静默截断过长表单字段（防止 Wi-Fi 密码截断）
+    }
+    dst[out++] = decoded;
   }
   dst[out] = '\0';
+  return true;
 }
 
-bool extractFormField(const char* form, const char* key, char* out, size_t outCap) {
+bool extractFormField(const char* form, const char* key, char* out, size_t outCap, bool& overflow) {
   out[0]              = '\0';
+  overflow            = false;
   const size_t keyLen = strlen(key);
   const char* p       = form;
   while (*p) {
     const char* amp = strchr(p, '&');
     const size_t segLen = amp ? static_cast<size_t>(amp - p) : strlen(p);
     if (segLen > keyLen && strncmp(p, key, keyLen) == 0 && p[keyLen] == '=') {
-      urlDecode(p + keyLen + 1, segLen - keyLen - 1, out, outCap);
+      if (!urlDecode(p + keyLen + 1, segLen - keyLen - 1, out, outCap)) {
+        overflow = true;
+        return false;
+      }
       return true;
     }
     if (!amp) break;
@@ -258,7 +282,7 @@ esp_err_t handleRootGet(httpd_req_t* req) {
 }
 
 esp_err_t handleSetupPost(httpd_req_t* req) {
-  char form[256];
+  char form[512];
   const int rc = readHttpBody(req, form, sizeof(form));
   if (rc <= 0) {
     setHttpStatus(req, 400);
@@ -268,9 +292,16 @@ esp_err_t handleSetupPost(httpd_req_t* req) {
   char ssid[33]     = "";
   char pass[65]     = "";
   char hostname[33] = "";
-  extractFormField(form, "ssid", ssid, sizeof(ssid));
-  extractFormField(form, "password", pass, sizeof(pass));
-  extractFormField(form, "hostname", hostname, sizeof(hostname));
+  bool ovSsid       = false;
+  bool ovPass       = false;
+  bool ovHost       = false;
+  extractFormField(form, "ssid", ssid, sizeof(ssid), ovSsid);
+  extractFormField(form, "password", pass, sizeof(pass), ovPass);
+  extractFormField(form, "hostname", hostname, sizeof(hostname), ovHost);
+  if (ovSsid || ovPass || ovHost) {
+    setHttpStatus(req, 400);
+    return httpd_resp_sendstr(req, "Credentials too long");
+  }
   if (ssid[0] == '\0') {
     setHttpStatus(req, 400);
     return httpd_resp_sendstr(req, "SSID required");
@@ -370,6 +401,9 @@ void wsRemoveClient(int fd) {
 
 void onSessionClose(httpd_handle_t, int sockfd) {
   wsRemoveClient(sockfd);
+  if (sockfd >= 0) {
+    close(sockfd);
+  }
 }
 
 struct WsAsyncMsg {
@@ -422,8 +456,15 @@ esp_err_t handleWs(httpd_req_t* req) {
     return ESP_OK;
   }
   if (pkt.len >= sucker::SERIAL_LINE_BUF_LEN) {
-    http_server_ws_send_one(fd, "{\"err\":\"line_too_long\"}");
-    return ESP_OK;
+    // 负载未读取；同步回复错误帧后返回 ESP_FAIL 主动关闭连接，避免未消费字节破坏后续 WS 帧边界
+    static constexpr char kTooLong[] = "{\"err\":\"line_too_long\"}";
+    httpd_ws_frame_t errFrame        = {};
+    errFrame.type                    = HTTPD_WS_TYPE_TEXT;
+    errFrame.payload                 = reinterpret_cast<uint8_t*>(const_cast<char*>(kTooLong));
+    errFrame.len                     = sizeof(kTooLong) - 1;
+    httpd_ws_send_frame(req, &errFrame);
+    wsRemoveClient(fd);
+    return ESP_FAIL;
   }
 
   char payload[sucker::SERIAL_LINE_BUF_LEN];
@@ -450,6 +491,31 @@ esp_err_t handleWs(httpd_req_t* req) {
 }
 
 }  // namespace
+
+HttpReplyCtx* http_reply_ctx_create() {
+  auto* ctx = static_cast<HttpReplyCtx*>(calloc(1, sizeof(HttpReplyCtx)));
+  if (ctx == nullptr) return nullptr;
+  ctx->sem        = xSemaphoreCreateBinaryStatic(&ctx->semMem);
+  ctx->httpStatus = 500;
+  ctx->refCount   = 2;
+  return ctx;
+}
+
+void http_reply_ctx_release(HttpReplyCtx* ctx) {
+  if (ctx == nullptr) return;
+  bool shouldFree = false;
+  portENTER_CRITICAL(&g_httpCtxMux);
+  if (ctx->refCount > 0 && --ctx->refCount == 0) {
+    shouldFree = true;
+  }
+  portEXIT_CRITICAL(&g_httpCtxMux);
+  if (shouldFree) {
+    if (ctx->sem != nullptr) {
+      vSemaphoreDelete(ctx->sem);
+    }
+    free(ctx);
+  }
+}
 
 bool http_server_start(QueueHandle_t cmdQueue) {
   g_cmdQueue = cmdQueue;

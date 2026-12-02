@@ -1,5 +1,4 @@
 # 固件构建产物、本地缓存与敏感凭证覆盖（绝不入库）
-firmware/.pio/
 firmware/build*/
 firmware/managed_components/
 firmware/sdkconfig
@@ -14,11 +13,5 @@ __pycache__/
 *.pyc
 *.egg-info/
 .pytest_cache/
-
-# 运行时状态（兼容旧路径）
-host/bridge/settings.json
-
-# 测试用的临时 Chrome 配置
-.chrome-*/
 
 .DS_Store

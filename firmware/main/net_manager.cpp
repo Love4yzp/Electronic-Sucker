@@ -110,6 +110,7 @@ void enterStaConnectLocked(uint32_t nowMs) {
   configureStaSettings();
   g_mode         = NetMode::StaOnly;
   g_staConnected = false;
+  g_apClients    = 0;
   g_staIp[0]     = '\0';
   g_staStartedAt = nowMs;
   g_lastRetryAt  = nowMs;
@@ -133,9 +134,14 @@ void wifiEventHandler(void*, esp_event_base_t base, int32_t id, void* data) {
 
   if (base == WIFI_EVENT) {
     if (id == WIFI_EVENT_STA_DISCONNECTED) {
-      g_staConnected = false;
-      g_staIp[0]     = '\0';
-      g_statusDirty  = true;
+      const bool wasConnected = g_staConnected;
+      g_staConnected          = false;
+      g_staIp[0]              = '\0';
+      g_statusDirty           = true;
+      // 已连上的 STA 断线时刷新起始计时，给路由器瞬断 10s 重连窗口，并避免 24.8 天运行后计时回绕
+      if (wasConnected) {
+        g_staStartedAt = board_now_ms();
+      }
       // 仅在纯 STA 初始连接窗口内快速重连；在 APSTA 态严禁自动扫网踢掉 AP 客户端
       if (g_mode == NetMode::StaOnly && g_creds.configured) {
         esp_wifi_connect();
@@ -145,6 +151,9 @@ void wifiEventHandler(void*, esp_event_base_t base, int32_t id, void* data) {
       g_statusDirty = true;
     } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
       if (g_apClients > 0) --g_apClients;
+      g_statusDirty = true;
+    } else if (id == WIFI_EVENT_AP_STOP) {
+      g_apClients   = 0;
       g_statusDirty = true;
     }
   } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {

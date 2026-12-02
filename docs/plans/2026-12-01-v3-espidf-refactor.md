@@ -3,16 +3,16 @@
 > **文档性质**：架构演进提案与实施进展记录（记录文档，**不代表当前仓库已落地的代码现状**；当前已落地架构以 [docs/architecture.md](../architecture.md) 为准）。
 > **创建日期**：2026-12-01
 > **目标版本**：`v3.0`
-> **当前状态**：`In Progress`（Milestone 1 已完成，准备进入 Milestone 2）
+> **当前状态**：`Implemented`（Milestone 1~4 已全部落地，三板型编译、宿主机单测、CLI 单测与真机 HIL 全链路通过）
 
 ## 进展总览
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | Milestone 1 | 纯 C++17 `sucker_core` 多区/JSON 升级 + 宿主机 CMake 单测 | ✅ 已完成 |
-| Milestone 2 | 纯 ESP-IDF v5.5 基础固件（PCA9685 + NVS + USB-CDC + UART1 + `BOOT` 键） | ⬜ 待启动 |
-| Milestone 3 | Wi-Fi 配网三板斧 + 原生 `esp_http_server` (HTTP REST + WebSocket) | ⬜ 待启动 |
-| Milestone 4 | 宿主机清理（移除 `bridge.py` / `host/web/` / PlatformIO）与 `docs/protocol.md` 成册 | ⬜ 待启动 |
+| Milestone 2 | 纯 ESP-IDF v5.5 基础固件（PCA9685 + NVS + USB-CDC + UART1 + `BOOT` 键） | ✅ 已完成 |
+| Milestone 3 | Wi-Fi 配网三板斧 + 原生 `esp_http_server` (HTTP REST + WebSocket) | ✅ 已完成 |
+| Milestone 4 | 宿主机清理（移除 `bridge.py` / `host/web/` / PlatformIO）与 `docs/protocol.md` 成册 | ✅ 已完成 |
 
 ---
 

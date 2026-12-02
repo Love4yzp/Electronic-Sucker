@@ -1,12 +1,18 @@
-"""Electronic Sucker 统一命令行控制台（Typer）。
+"""Electronic-Sucker v3.0 统一命令行工具（纯 ESP-IDF · 零宿主机桥接）。
 
-覆盖固件编译/烧录/串口监视、前台 Web 桥接启动、串口扫描、状态查看与设备点动/取放。
-不做自研后台守护进程；常驻运行请直接配合 systemd --user / launchd / tmux 启动 `sucker web`。
+覆盖：
+- ESP-IDF 固件构建 / 烧录（esp32c3 / esp32s3 / esp32c6，自动注入本地 sdkconfig.local.defaults）
+- 宿主机 sucker_core CMake 单测
+- 串口扫描与纯净 JSON 监视
+- 通过 USB 串口或直连 ESP32 HTTP API (`/api/v1/*`) 完成配网、状态查看、多区取放、单路点动与参数配置
 """
 
 from __future__ import annotations
 
+import glob
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,43 +25,53 @@ from typing import Annotated, Any
 import serial
 import typer
 
-from host.bridge import bridge as bridge_mod
-
-DEFAULT_ENV = "xiao_esp32c3"
-DEFAULT_HTTP_URL = "http://127.0.0.1:8787"
+BAUD = 115200
+DEFAULT_TARGET = "esp32s3"
+SUPPORTED_TARGETS = ("esp32c3", "esp32s3", "esp32c6")
+TARGET_ALIASES = {
+    "esp32c3": "esp32c3",
+    "xiao_esp32c3": "esp32c3",
+    "c3": "esp32c3",
+    "esp32s3": "esp32s3",
+    "xiao_esp32s3": "esp32s3",
+    "s3": "esp32s3",
+    "esp32c6": "esp32c6",
+    "xiao_esp32c6": "esp32c6",
+    "c6": "esp32c6",
+}
 VALID_JOG_TARGETS = ("P1", "P2", "V1", "V2")
+BLOCKLIST = ("Bluetooth", "debug-console", "wlan-debug")
 
 app = typer.Typer(
     name="sucker",
     no_args_is_help=True,
     add_completion=False,
-    help="电子吸盘控制器 CLI（固件编译/烧录/监视 · 前台 Web 桥接 · 状态查看与控制）",
+    help="Electronic-Sucker v3.0 CLI（ESP-IDF 固件构建/烧录 · Wi-Fi 配网 · 串口/HTTP 直连调试）",
 )
 
 
-# ============================== 公共工具函数 ==============================
+# ============================== 路径与工具链定位 ==============================
 
 
-def _resolve_pio() -> list[str]:
-    """优先使用系统 pio，否则回退到 uvx --from platformio pio。"""
-    if shutil.which("pio"):
-        return ["pio"]
-    if shutil.which("uvx"):
-        return ["uvx", "--from", "platformio", "pio"]
+def normalize_target(raw: str) -> str:
+    """规范化目标芯片名，兼容 esp32c3 / xiao_esp32c3 / c3 等写法。"""
+    key = raw.strip().lower()
+    if key in TARGET_ALIASES:
+        return TARGET_ALIASES[key]
     typer.echo(
-        "错误：未找到 pio 或 uvx。请先安装 uv (https://docs.astral.sh/uv/) 或执行: uv tool install platformio",
+        f"错误：不支持的目标板型 {raw!r}，可选值：{', '.join(SUPPORTED_TARGETS)}",
         err=True,
     )
-    raise typer.Exit(code=127)
+    raise typer.Exit(code=2)
 
 
-def _resolve_firmware_dir(explicit: Path | None = None) -> Path:
-    """定位 PlatformIO 固件目录（含 platformio.ini）。"""
+def resolve_firmware_dir(explicit: Path | None = None) -> Path:
+    """定位 ESP-IDF 固件目录（含 CMakeLists.txt 与 sdkconfig.defaults）。"""
     if explicit is not None:
         fw = explicit.expanduser().resolve()
-        if (fw / "platformio.ini").is_file():
+        if (fw / "CMakeLists.txt").is_file() and (fw / "sdkconfig.defaults").is_file():
             return fw
-        typer.echo(f"错误：指定的固件目录无效（缺少 platformio.ini）: {fw}", err=True)
+        typer.echo(f"错误：指定的固件目录无效（缺少 CMakeLists.txt / sdkconfig.defaults）: {fw}", err=True)
         raise typer.Exit(code=2)
 
     candidates: list[Path] = []
@@ -66,88 +82,174 @@ def _resolve_firmware_dir(explicit: Path | None = None) -> Path:
     candidates.append(repo_root / "firmware")
 
     for cand in candidates:
-        if (cand / "platformio.ini").is_file():
+        if (cand / "CMakeLists.txt").is_file() and (cand / "sdkconfig.defaults").is_file():
             return cand
 
-    typer.echo("错误：未找到 firmware/platformio.ini，请在项目目录内运行或通过 --firmware-dir 指定。", err=True)
+    typer.echo("错误：未找到 firmware/CMakeLists.txt，请在项目目录内运行或通过 --firmware-dir 指定。", err=True)
     raise typer.Exit(code=2)
 
 
-def _run_subprocess(cmd: list[str], *, allow_ctrl_c: bool = False) -> int:
-    """执行外部子进程并透传标准输入输出。"""
+def resolve_idf_export(explicit_idf: Path | None = None) -> Path | None:
+    """查找 ESP-IDF 的 export.sh；若 idf.py 已在 PATH 中可直接返回 None。"""
+    if explicit_idf is not None:
+        exp = explicit_idf.expanduser().resolve() / "export.sh"
+        if exp.is_file():
+            return exp
+        typer.echo(f"错误：指定的 IDF_PATH 下未找到 export.sh: {exp}", err=True)
+        raise typer.Exit(code=2)
+
+    if shutil.which("idf.py"):
+        return None
+
+    env_idf = os.environ.get("IDF_PATH")
+    candidates: list[Path] = []
+    if env_idf:
+        candidates.append(Path(env_idf).expanduser() / "export.sh")
+    home = Path.home()
+    candidates.extend(
+        [
+            home / "esp" / "esp-idf-v5.5.4" / "export.sh",
+            home / "esp" / "esp-idf" / "export.sh",
+            home / "esp-idf" / "export.sh",
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    typer.echo(
+        "错误：未找到 idf.py 或 ESP-IDF export.sh。请设置环境变量 IDF_PATH 或安装 ESP-IDF v5.5+。",
+        err=True,
+    )
+    raise typer.Exit(code=127)
+
+
+def build_sdkconfig_defaults_arg(fw_dir: Path, target: str) -> str:
+    """拼装多层 SDKCONFIG_DEFAULTS（公共 + 板级 + 可选本地私有覆盖）。"""
+    parts = ["sdkconfig.defaults", f"sdkconfig.defaults.{target}"]
+    if (fw_dir / "sdkconfig.local.defaults").is_file():
+        parts.append("sdkconfig.local.defaults")
+    return ";".join(parts)
+
+
+def _run_idf(fw_dir: Path, idf_args: list[str], *, idf_path: Path | None = None, allow_ctrl_c: bool = False) -> int:
+    export_sh = resolve_idf_export(idf_path)
     try:
-        completed = subprocess.run(cmd)
+        if export_sh is None:
+            completed = subprocess.run(["idf.py", *idf_args], cwd=str(fw_dir))
+        else:
+            quoted_args = " ".join(shlex.quote(a) for a in idf_args)
+            shell_cmd = f"source {shlex.quote(str(export_sh))} >/dev/null 2>&1 && idf.py {quoted_args}"
+            completed = subprocess.run(["bash", "-c", shell_cmd], cwd=str(fw_dir))
         return completed.returncode
     except KeyboardInterrupt:
         return 0 if allow_ctrl_c else 130
 
 
-def _http_request(url: str, path: str, payload: dict[str, Any] | None = None, timeout: float = 1.0) -> dict[str, Any] | None:
-    """尝试访问本地桥接服务 HTTP API；不可达时返回 None。"""
-    target = url.rstrip("/") + path
+def _run_subprocess(cmd: list[str], *, cwd: Path | None = None, allow_ctrl_c: bool = False) -> int:
+    try:
+        completed = subprocess.run(cmd, cwd=str(cwd) if cwd else None)
+        return completed.returncode
+    except KeyboardInterrupt:
+        return 0 if allow_ctrl_c else 130
+
+
+# ============================== 串口与 HTTP 通信 ==============================
+
+
+def candidate_ports() -> list[str]:
+    found: list[str] = []
+    for pat in (
+        "/dev/ttyACM*",
+        "/dev/cu.usbmodem*",
+        "/dev/ttyUSB*",
+        "/dev/cu.wchusbserial*",
+        "/dev/cu.usbserial*",
+    ):
+        for p in sorted(glob.glob(pat)):
+            if not any(b in p for b in BLOCKLIST) and p not in found:
+                found.append(p)
+    return found
+
+
+def find_port() -> str | None:
+    ports = candidate_ports()
+    for p in ports:
+        if "ttyACM" in p or "usbmodem" in p or "wchusbserial" in p:
+            return p
+    return ports[0] if ports else None
+
+
+def _normalize_host_url(host: str) -> str:
+    h = host.strip().rstrip("/")
+    if not h.startswith(("http://", "https://")):
+        h = "http://" + h
+    return h
+
+
+def _http_request(
+    host: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 2.0,
+) -> tuple[int, dict[str, Any]]:
+    url = _normalize_host_url(host) + path
     data = None
-    headers = {}
+    headers: dict[str, str] = {}
     method = "GET"
     if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json"
         method = "POST"
-    req = urllib.request.Request(target, data=data, headers=headers, method=method)
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return None
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", "replace")
+        try:
+            return err.code, json.loads(raw)
+        except ValueError:
+            return err.code, {"err": f"http_{err.code}", "detail": raw}
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        typer.echo(f"错误：无法连接设备 {url}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _open_serial(port: str | None) -> tuple[str, serial.Serial]:
-    """解析并打开串口。"""
-    chosen = port or bridge_mod.find_port()
+    chosen = port or find_port()
     if not chosen:
-        typer.echo("错误：未发现可用串口设备（可用 `sucker ports` 检查）。", err=True)
+        typer.echo("错误：未发现可用串口设备（可用 `sucker ports` 检查，或传 `--host <ip>` 走 Wi-Fi）。", err=True)
         raise typer.Exit(code=2)
     try:
-        ser = serial.Serial(chosen, bridge_mod.BAUD, timeout=0.25, write_timeout=2)
+        ser = serial.Serial(chosen, BAUD, timeout=0.25, write_timeout=2)
     except (serial.SerialException, OSError) as exc:
         typer.echo(f"错误：无法打开串口 {chosen}: {exc}", err=True)
-        typer.echo("提示：检查 `sucker web` / `sucker monitor` 是否占用串口，或当前用户是否在 dialout/uucp 组。", err=True)
         raise typer.Exit(code=2) from exc
     return chosen, ser
 
 
-def _serial_handshake(ser: serial.Serial, timeout: float = 1.8) -> None:
-    """发 PING 握手，等待 READY 或 PONG。"""
-    ser.write(b"PING\n")
-    ser.flush()
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        raw = ser.readline()
-        if not raw:
-            continue
-        text = raw.decode("utf-8", "replace").strip()
-        if "READY" in text or text == "PONG":
-            return
-
-
-def _serial_send_and_read(
+def _serial_send_json(
     ser: serial.Serial,
-    command: str,
+    payload: dict[str, Any],
     *,
     expect_state: bool = True,
-    wait: float = 1.2,
-) -> tuple[dict[str, Any] | None, list[str]]:
-    """发送单行串口命令，返回最新状态 JSON（如有）与所有原始回复行。"""
-    ser.write((command.strip() + "\n").encode("ascii"))
+    wait: float = 1.0,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
+    """通过串口发送单行 JSON 指令，返回 (ack_or_err, latest_state, raw_lines)。"""
+    ser.reset_input_buffer()
+    raw_cmd = json.dumps(payload, separators=(",", ":")) + "\n"
+    ser.write(raw_cmd.encode("utf-8"))
     ser.flush()
 
-    lines: list[str] = []
+    ack: dict[str, Any] | None = None
     state: dict[str, Any] | None = None
-    ack_seen = False
+    lines: list[str] = []
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         raw = ser.readline()
         if not raw:
-            if state is not None or (not expect_state and ack_seen):
+            if (expect_state and state is not None) or (not expect_state and ack is not None):
                 break
             continue
         text = raw.decode("utf-8", "replace").strip()
@@ -161,133 +263,168 @@ def _serial_send_and_read(
                 continue
             if obj.get("ev") == "state":
                 state = obj
-                # 拿到最新状态后只需很短窗口收尾，避免白等
-                deadline = min(deadline, time.monotonic() + 0.15)
+                if expect_state:
+                    deadline = min(deadline, time.monotonic() + 0.12)
             elif "ok" in obj or "err" in obj:
-                ack_seen = True
-                if not expect_state:
-                    deadline = min(deadline, time.monotonic() + 0.15)
-    return state, lines
+                ack = obj
+                if not expect_state or "err" in obj:
+                    deadline = min(deadline, time.monotonic() + 0.12)
+    return ack, state, lines
+
+
+def _parse_channel(ch: str) -> str | int:
+    norm = ch.strip().lower()
+    if norm == "all":
+        return "all"
+    if norm.isdigit() and int(norm) >= 1:
+        return int(norm)
+    typer.echo(f"错误：无效通道 {ch!r}，可选值：all / 1 / 2", err=True)
+    raise typer.Exit(code=2)
 
 
 def _format_status(state: dict[str, Any], *, source: str) -> str:
-    """把状态字典格式化为终端易读文本。"""
-    pump_on = bool(state.get("pump"))
-    valve_on = bool(state.get("valve"))
-    connected = state.get("connected", True)
-    ready = state.get("ready", True)
-    port = state.get("port") or "-"
-    mode = state.get("mode", "-")
-    pick_ms = state.get("pick_ms", "-")
-    drop_ms = state.get("drop_ms", "-")
-    watchdog = state.get("watchdog", "-")
+    dev = state.get("device_id", "-")
+    fw = state.get("fw", "-")
+    board = state.get("board", "-")
+    ready = state.get("driver_ready", False)
+    pump = state.get("pump", [])
+    valve = state.get("valve", [])
     test_ch = state.get("test", "-")
-
-    pump_label = "吸取中 (pump=1)" if pump_on else "停止 (pump=0)"
-    valve_label = "放气中 (valve=1)" if valve_on else "关闭 (valve=0)"
+    cfg = state.get("config", {})
+    net = state.get("net", {})
+    sensor = state.get("sensor", {})
 
     lines = [
         f"来源     : {source}",
-        f"串口/设备: {port}  (connected={connected}, ready={ready})",
-        f"吸盘输出 : {pump_label}   [注：控制器输出状态，非物理负压传感器反馈]",
-        f"电磁阀   : {valve_label}",
+        f"设备     : {dev} ({board}, {fw}, pca9685_ready={ready})",
+        f"气泵输出 : {pump}   [Zone1, Zone2]",
+        f"电磁阀   : {valve}   [Zone1, Zone2]",
     ]
     if test_ch and test_ch != "-":
         lines.append(f"单路点动 : {test_ch}")
-    lines.append(f"参数     : mode={mode}, pick_ms={pick_ms}, drop_ms={drop_ms}, watchdog={watchdog}ms")
-    if state.get("last_error"):
-        lines.append(f"最近错误 : {state['last_error']}")
+    lines.append(
+        f"配置参数 : mode={cfg.get('mode', '-')}, pick_ms={cfg.get('pick_ms', '-')}, "
+        f"drop_ms={cfg.get('drop_ms', '-')}, watchdog_ms={cfg.get('watchdog_ms', '-')}"
+    )
+    lines.append(
+        f"网络状态 : mode={net.get('mode', '-')}, ssid={net.get('ssid', '-')}, "
+        f"ip={net.get('ip', '-')}, rssi={net.get('rssi', '-')}, "
+        f"mdns={net.get('mdns', '-')}, ws_clients={net.get('ws_clients', 0)}"
+    )
+    if sensor.get("present"):
+        lines.append(
+            f"负压传感 : vacuum_kpa={sensor.get('vacuum_kpa')}, gripped={sensor.get('gripped')}"
+        )
     return "\n".join(lines)
 
 
-# ============================== Web 前台服务 ==============================
-
-
-@app.command("web")
-def cmd_web(
-    port: Annotated[str | None, typer.Option("-p", "--port", help="指定串口设备，默认自动探测")] = None,
-    http_port: Annotated[int, typer.Option("--http-port", help="网页 HTTP 端口")] = 8787,
-    host: Annotated[str, typer.Option("--host", help="指定监听地址（传具体 IP 时仅绑该地址，如 NetBird IP）")] = "127.0.0.1",
-    lan: Annotated[
-        bool,
-        typer.Option("--lan/--no-lan", help="默认监听 0.0.0.0 开放局域网与 NetBird 访问；传 --no-lan 仅本机"),
-    ] = True,
-    config: Annotated[str | None, typer.Option("--config", help="参数配置文件路径")] = None,
-    open_browser: Annotated[bool, typer.Option("--open", help="启动后自动打开浏览器")] = False,
-) -> None:
-    """前台启动浏览器控制与串口桥接服务（默认开放局域网/NetBird，Ctrl+C 发送 STOP 退出）。"""
-    code = bridge_mod.serve(
-        port=port,
-        http_port=http_port,
-        host=host,
-        lan=lan,
-        config=config,
-        open_browser=open_browser,
-    )
-    raise typer.Exit(code=code)
-
-
-# ============================== PlatformIO 固件命令 ==============================
+# ============================== ESP-IDF 构建 / 烧录 / 单测 ==============================
 
 
 @app.command("build")
 def cmd_build(
-    env: Annotated[
+    target: Annotated[
         list[str] | None,
-        typer.Option("-e", "--env", help=f"PlatformIO 板型环境，可重复传入多个（默认 {DEFAULT_ENV}）"),
+        typer.Option("-t", "--target", help=f"目标芯片（esp32c3/esp32s3/esp32c6，可重复传入，默认 {DEFAULT_TARGET}）"),
     ] = None,
     firmware_dir: Annotated[Path | None, typer.Option("--firmware-dir", help="固件工程目录")] = None,
+    idf_path: Annotated[Path | None, typer.Option("--idf-path", help="显式指定 ESP-IDF 目录")] = None,
 ) -> None:
-    """仅编译 XIAO ESP32 固件（PlatformIO）。"""
-    pio = _resolve_pio()
-    fw = _resolve_firmware_dir(firmware_dir)
-    envs = env or [DEFAULT_ENV]
-    cmd = [*pio, "run", "-d", str(fw)]
-    for item in envs:
-        cmd.extend(["-e", item])
-    typer.echo(f">> 编译固件 (env: {', '.join(envs)})")
-    raise typer.Exit(code=_run_subprocess(cmd))
+    """使用原生 ESP-IDF (idf.py) 编译一个或多个 XIAO ESP32 固件。"""
+    fw = resolve_firmware_dir(firmware_dir)
+    targets = [normalize_target(t) for t in (target or [DEFAULT_TARGET])]
+
+    for tgt in targets:
+        build_dir = f"build-{tgt}"
+        defaults = build_sdkconfig_defaults_arg(fw, tgt)
+        typer.echo(f">> 编译 ESP-IDF 固件 (target={tgt}, defaults={defaults})")
+        args = [
+            "-B",
+            build_dir,
+            f"-DIDF_TARGET={tgt}",
+            f"-DSDKCONFIG={build_dir}/sdkconfig",
+            f"-DSDKCONFIG_DEFAULTS={defaults}",
+            "build",
+        ]
+        code = _run_idf(fw, args, idf_path=idf_path)
+        if code != 0:
+            raise typer.Exit(code=code)
 
 
 @app.command("flash")
 def cmd_flash(
-    env: Annotated[str, typer.Option("-e", "--env", help="PlatformIO 板型环境")] = DEFAULT_ENV,
+    target: Annotated[str, typer.Option("-t", "--target", help="目标芯片（esp32c3/esp32s3/esp32c6）")] = DEFAULT_TARGET,
     port: Annotated[str | None, typer.Option("-p", "--port", help="烧录串口，默认自动探测")] = None,
     firmware_dir: Annotated[Path | None, typer.Option("--firmware-dir", help="固件工程目录")] = None,
+    idf_path: Annotated[Path | None, typer.Option("--idf-path", help="显式指定 ESP-IDF 目录")] = None,
 ) -> None:
-    """编译并烧录 XIAO ESP32 固件（PlatformIO）。"""
-    pio = _resolve_pio()
-    fw = _resolve_firmware_dir(firmware_dir)
-    cmd = [*pio, "run", "-d", str(fw), "-e", env, "-t", "upload"]
-    if port:
-        cmd.extend(["--upload-port", port])
-    suffix = f", port: {port}" if port else ""
-    typer.echo(f">> 编译并烧录固件 (env: {env}{suffix})")
-    code = _run_subprocess(cmd)
+    """编译并烧录 ESP-IDF 固件到 XIAO ESP32。"""
+    fw = resolve_firmware_dir(firmware_dir)
+    tgt = normalize_target(target)
+    chosen = port or find_port()
+    build_dir = f"build-{tgt}"
+    defaults = build_sdkconfig_defaults_arg(fw, tgt)
+
+    args = [
+        "-B",
+        build_dir,
+        f"-DIDF_TARGET={tgt}",
+        f"-DSDKCONFIG={build_dir}/sdkconfig",
+        f"-DSDKCONFIG_DEFAULTS={defaults}",
+    ]
+    if chosen:
+        args.extend(["-p", chosen])
+    args.append("flash")
+
+    typer.echo(f">> 编译并烧录固件 (target={tgt}{f', port={chosen}' if chosen else ''})")
+    code = _run_idf(fw, args, idf_path=idf_path)
     if code == 0:
-        typer.echo(">> 烧录完成。可执行 `sucker status` 或 `sucker web --open` 开始使用。")
+        typer.echo(">> 烧录完成。可执行 `sucker status` 验证设备状态与 IP。")
     raise typer.Exit(code=code)
+
+
+@app.command("test-core")
+def cmd_test_core(
+    firmware_dir: Annotated[Path | None, typer.Option("--firmware-dir", help="固件工程目录")] = None,
+) -> None:
+    """在宿主机运行纯 C++17 sucker_core CMake + CTest 单元测试（无需硬件）。"""
+    fw = resolve_firmware_dir(firmware_dir)
+    src = fw / "host_test"
+    bld = fw / "build-host-test"
+    gen = ["-G", "Ninja"] if shutil.which("ninja") else []
+    for cmd in (
+        ["cmake", "-S", str(src), "-B", str(bld), *gen],
+        ["cmake", "--build", str(bld)],
+        ["ctest", "--test-dir", str(bld), "--output-on-failure", "-V"],
+    ):
+        code = _run_subprocess(cmd)
+        if code != 0:
+            raise typer.Exit(code=code)
 
 
 @app.command("monitor")
 def cmd_monitor(
-    env: Annotated[str, typer.Option("-e", "--env", help="PlatformIO 板型环境")] = DEFAULT_ENV,
     port: Annotated[str | None, typer.Option("-p", "--port", help="串口设备，默认自动探测")] = None,
-    baud: Annotated[int, typer.Option("-b", "--baud", help="串口波特率")] = bridge_mod.BAUD,
-    firmware_dir: Annotated[Path | None, typer.Option("--firmware-dir", help="固件工程目录")] = None,
+    baud: Annotated[int, typer.Option("-b", "--baud", help="串口波特率")] = BAUD,
 ) -> None:
-    """打开 PlatformIO 串口监视器（Ctrl+C 退出）。"""
-    pio = _resolve_pio()
-    fw = _resolve_firmware_dir(firmware_dir)
-    chosen = port or bridge_mod.find_port()
-    cmd = [*pio, "device", "monitor", "-d", str(fw), "-e", env, "-b", str(baud)]
-    if chosen:
-        cmd.extend(["-p", chosen])
-    typer.echo(f">> 打开串口监视器 (baud: {baud}{f', port: {chosen}' if chosen else ''})，Ctrl+C 退出")
-    raise typer.Exit(code=_run_subprocess(cmd, allow_ctrl_c=True))
+    """监听设备 USB 串口 JSON 协议输出（不触发复位，Ctrl+C 退出）。"""
+    chosen, ser = _open_serial(port)
+    typer.echo(f">> 监听串口 {chosen} @ {baud}（Ctrl+C 退出）")
+    try:
+        with ser:
+            ser.baudrate = baud
+            while True:
+                raw = ser.readline()
+                if not raw:
+                    continue
+                text = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if text:
+                    typer.echo(text)
+    except KeyboardInterrupt:
+        return
 
 
-# ============================== 串口与状态 / 控制命令 ==============================
+# ============================== 设备控制与配网命令 ==============================
 
 
 @app.command("ports")
@@ -295,11 +432,11 @@ def cmd_ports(
     port: Annotated[str | None, typer.Option("-p", "--port", help="高亮指定串口")] = None,
 ) -> None:
     """扫描并列出候选串口设备。"""
-    ports = bridge_mod.candidate_ports()
+    ports = candidate_ports()
     if not ports:
         typer.echo("没有发现候选串口设备")
         raise typer.Exit(code=0)
-    preferred = port or bridge_mod.find_port()
+    preferred = port or find_port()
     for item in ports:
         mark = "  <-- 将使用" if item == preferred else ""
         typer.echo(f"  {item}{mark}")
@@ -307,158 +444,156 @@ def cmd_ports(
 
 @app.command("status")
 def cmd_status(
-    url: Annotated[str, typer.Option("--url", help="本地 Web 桥接地址")] = DEFAULT_HTTP_URL,
-    port: Annotated[str | None, typer.Option("-p", "--port", help="直连串口路径")] = None,
-    direct_serial: Annotated[bool, typer.Option("--serial", help="跳过 Web API，强制直连串口查询")] = False,
-    watch: Annotated[bool, typer.Option("-w", "--watch", help="持续刷新状态（Ctrl+C 退出）")] = False,
+    host: Annotated[str | None, typer.Option("--host", help="设备 Wi-Fi IP 或 mDNS（如 10.8.0.137 / sucker-xxxx.local）")] = None,
+    port: Annotated[str | None, typer.Option("-p", "--port", help="直连 USB 串口路径")] = None,
+    watch: Annotated[bool, typer.Option("-w", "--watch", help="持续刷新状态（不喂看门狗，Ctrl+C 退出）")] = False,
     interval: Annotated[float, typer.Option("--interval", help="--watch 刷新间隔（秒）")] = 0.5,
     as_json: Annotated[bool, typer.Option("--json", help="输出原始 JSON")] = False,
 ) -> None:
-    """查看吸盘（气泵）、电磁阀与设备连接状态。"""
+    """查看设备状态（支持 Wi-Fi HTTP `/api/v1/status` 或 USB 串口直连，只读绝不喂看门狗）。"""
     interval = max(0.1, interval)
-
-    if not direct_serial:
-        snapshot = _http_request(url, "/api/status")
-        if snapshot is not None:
-            source = f"web ({url})"
-            try:
-                while True:
-                    if as_json:
-                        typer.echo(json.dumps(snapshot, ensure_ascii=False))
-                    else:
-                        if watch:
-                            typer.echo(f"--- {time.strftime('%H:%M:%S')} ---")
-                        typer.echo(_format_status(snapshot, source=source))
-                    if not watch:
-                        return
-                    time.sleep(interval)
-                    next_snap = _http_request(url, "/api/status")
-                    if next_snap is None:
-                        typer.echo("错误：Web 桥接服务已断开。", err=True)
-                        raise typer.Exit(code=1)
-                    snapshot = next_snap
-            except KeyboardInterrupt:
-                return
-
-    chosen, ser = _open_serial(port)
-    source = f"serial ({chosen})"
     try:
-        with ser:
-            _serial_handshake(ser)
+        if host:
+            src = f"http ({host})"
             while True:
-                state, lines = _serial_send_and_read(ser, "STATUS")
-                if state is None:
-                    typer.echo(f"错误：未收到固件状态 JSON（原始输出: {lines or '无'}）。", err=True)
+                code, state = _http_request(host, "/api/v1/status")
+                if code != 200:
+                    typer.echo(f"错误：HTTP {code} {json.dumps(state, ensure_ascii=False)}", err=True)
                     raise typer.Exit(code=1)
-                state = {"port": chosen, "connected": True, "ready": True, **state}
                 if as_json:
                     typer.echo(json.dumps(state, ensure_ascii=False))
                 else:
                     if watch:
                         typer.echo(f"--- {time.strftime('%H:%M:%S')} ---")
-                    typer.echo(_format_status(state, source=source))
+                    typer.echo(_format_status(state, source=src))
                 if not watch:
                     return
                 time.sleep(interval)
+        else:
+            chosen, ser = _open_serial(port)
+            src = f"serial ({chosen})"
+            with ser:
+                while True:
+                    _, state, lines = _serial_send_json(ser, {"cmd": "status"}, expect_state=True)
+                    if state is None:
+                        typer.echo(f"错误：未收到状态 JSON（原始输出: {lines or '无'}）。", err=True)
+                        raise typer.Exit(code=1)
+                    if as_json:
+                        typer.echo(json.dumps(state, ensure_ascii=False))
+                    else:
+                        if watch:
+                            typer.echo(f"--- {time.strftime('%H:%M:%S')} ---")
+                        typer.echo(_format_status(state, source=src))
+                    if not watch:
+                        return
+                    time.sleep(interval)
     except KeyboardInterrupt:
         return
 
 
 @app.command("pick")
 def cmd_pick(
-    ms: Annotated[int, typer.Argument(help="吸取时长（毫秒，0 = 保持到放下）")] = 0,
-    url: Annotated[str, typer.Option("--url", help="本地 Web 桥接地址")] = DEFAULT_HTTP_URL,
-    port: Annotated[str | None, typer.Option("-p", "--port", help="直连串口路径")] = None,
-    direct_serial: Annotated[bool, typer.Option("--serial", help="跳过 Web API，强制直连串口")] = False,
+    ms: Annotated[int | None, typer.Argument(help="吸取时长（毫秒，省略用默认配置，0 强制持续保持）")] = None,
+    ch: Annotated[str, typer.Option("--ch", help="通道区：all / 1 / 2")] = "all",
+    host: Annotated[str | None, typer.Option("--host", help="通过 Wi-Fi HTTP 发送")] = None,
+    port: Annotated[str | None, typer.Option("-p", "--port", help="通过 USB 串口发送")] = None,
 ) -> None:
-    """开启吸盘气泵（优先经由运行中的 Web 桥接，否则直连串口）。"""
-    if ms < 0:
+    """开启指定区气泵吸取。"""
+    if ms is not None and ms < 0:
         typer.echo("错误：时长不能为负数。", err=True)
         raise typer.Exit(code=2)
+    channel = _parse_channel(ch)
+    body: dict[str, Any] = {"ch": channel}
+    if ms is not None:
+        body["ms"] = ms
 
-    if not direct_serial:
-        resp = _http_request(url, "/api/pick", {"pick_ms": ms})
-        if resp is not None:
-            typer.echo(f"已发送吸取指令（via web, pick_ms={ms}, ok={resp.get('ok')}）")
-            return
+    if host:
+        code, resp = _http_request(host, "/api/v1/pick", body)
+        typer.echo(json.dumps(resp, ensure_ascii=False))
+        raise typer.Exit(code=0 if code == 200 else 1)
 
     chosen, ser = _open_serial(port)
     with ser:
-        _serial_handshake(ser)
-        state, lines = _serial_send_and_read(ser, f"PICK {ms}")
-    typer.echo(f"已发送 PICK {ms}（via serial {chosen}）")
+        ack, state, lines = _serial_send_json(ser, {"cmd": "pick", **body})
+    typer.echo(f"已发送 pick (ch={channel}{f', ms={ms}' if ms is not None else ''}, serial={chosen})")
     if state is not None:
-        typer.echo(_format_status({"port": chosen, "connected": True, "ready": True, **state}, source=f"serial ({chosen})"))
-        if ms == 0 and state.get("watchdog", 0):
-            typer.echo(
-                f"提示：当前未运行 `sucker web` 维持心跳，固件看门狗将在 {state['watchdog']} ms 后自动关泵。"
-            )
+        typer.echo(_format_status(state, source=f"serial ({chosen})"))
+    elif ack is not None:
+        typer.echo(json.dumps(ack, ensure_ascii=False))
     elif lines:
         typer.echo("\n".join(lines))
+    if ack is not None and "err" in ack:
+        raise typer.Exit(code=1)
 
 
 @app.command("drop")
 def cmd_drop(
-    ms: Annotated[int | None, typer.Argument(help="放气脉冲时长（毫秒，省略则使用默认设置）")] = None,
-    url: Annotated[str, typer.Option("--url", help="本地 Web 桥接地址")] = DEFAULT_HTTP_URL,
-    port: Annotated[str | None, typer.Option("-p", "--port", help="直连串口路径")] = None,
-    direct_serial: Annotated[bool, typer.Option("--serial", help="跳过 Web API，强制直连串口")] = False,
+    ms: Annotated[int | None, typer.Argument(help="放气脉冲时长（毫秒，省略用默认配置）")] = None,
+    ch: Annotated[str, typer.Option("--ch", help="通道区：all / 1 / 2")] = "all",
+    host: Annotated[str | None, typer.Option("--host", help="通过 Wi-Fi HTTP 发送")] = None,
+    port: Annotated[str | None, typer.Option("-p", "--port", help="通过 USB 串口发送")] = None,
 ) -> None:
-    """关气泵并脉冲开启电磁阀放料（优先经由运行中的 Web 桥接，否则直连串口）。"""
+    """关闭指定区气泵并开启电磁阀放气脉冲。"""
     if ms is not None and ms < 0:
         typer.echo("错误：时长不能为负数。", err=True)
         raise typer.Exit(code=2)
+    channel = _parse_channel(ch)
+    body: dict[str, Any] = {"ch": channel}
+    if ms is not None:
+        body["ms"] = ms
 
-    if not direct_serial:
-        body: dict[str, Any] = {} if ms is None else {"drop_ms": ms}
-        resp = _http_request(url, "/api/drop", body)
-        if resp is not None:
-            typer.echo(f"已发送放下指令（via web, drop_ms={resp.get('drop_ms')}, ok={resp.get('ok')}）")
-            return
+    if host:
+        code, resp = _http_request(host, "/api/v1/drop", body)
+        typer.echo(json.dumps(resp, ensure_ascii=False))
+        raise typer.Exit(code=0 if code == 200 else 1)
 
     chosen, ser = _open_serial(port)
-    cmd = "DROP" if ms is None else f"DROP {ms}"
     with ser:
-        _serial_handshake(ser)
-        state, lines = _serial_send_and_read(ser, cmd)
-    typer.echo(f"已发送 {cmd}（via serial {chosen}）")
+        ack, state, lines = _serial_send_json(ser, {"cmd": "drop", **body})
+    typer.echo(f"已发送 drop (ch={channel}{f', ms={ms}' if ms is not None else ''}, serial={chosen})")
     if state is not None:
-        typer.echo(_format_status({"port": chosen, "connected": True, "ready": True, **state}, source=f"serial ({chosen})"))
+        typer.echo(_format_status(state, source=f"serial ({chosen})"))
+    elif ack is not None:
+        typer.echo(json.dumps(ack, ensure_ascii=False))
     elif lines:
         typer.echo("\n".join(lines))
+    if ack is not None and "err" in ack:
+        raise typer.Exit(code=1)
 
 
 @app.command("stop")
 def cmd_stop(
-    url: Annotated[str, typer.Option("--url", help="本地 Web 桥接地址")] = DEFAULT_HTTP_URL,
-    port: Annotated[str | None, typer.Option("-p", "--port", help="直连串口路径")] = None,
-    direct_serial: Annotated[bool, typer.Option("--serial", help="跳过 Web API，强制直连串口")] = False,
+    host: Annotated[str | None, typer.Option("--host", help="通过 Wi-Fi HTTP 发送")] = None,
+    port: Annotated[str | None, typer.Option("-p", "--port", help="通过 USB 串口发送")] = None,
 ) -> None:
-    """急停：立即关闭全部四路输出。"""
-    if not direct_serial:
-        resp = _http_request(url, "/api/stop", {})
-        if resp is not None:
-            typer.echo(f"已发送急停 STOP（via web, ok={resp.get('ok')}）")
-            return
+    """急停：立即关闭全部泵阀输出。"""
+    if host:
+        code, resp = _http_request(host, "/api/v1/stop", {})
+        typer.echo(json.dumps(resp, ensure_ascii=False))
+        raise typer.Exit(code=0 if code == 200 else 1)
 
     chosen, ser = _open_serial(port)
     with ser:
-        _serial_handshake(ser)
-        state, lines = _serial_send_and_read(ser, "STOP")
-    typer.echo(f"已发送急停 STOP（via serial {chosen}）")
+        ack, state, lines = _serial_send_json(ser, {"cmd": "stop"})
+    typer.echo(f"已发送急停 stop (serial={chosen})")
     if state is not None:
-        typer.echo(_format_status({"port": chosen, "connected": True, "ready": True, **state}, source=f"serial ({chosen})"))
+        typer.echo(_format_status(state, source=f"serial ({chosen})"))
+    elif ack is not None:
+        typer.echo(json.dumps(ack, ensure_ascii=False))
     elif lines:
         typer.echo("\n".join(lines))
+    if ack is not None and "err" in ack:
+        raise typer.Exit(code=1)
 
 
 @app.command("jog")
 def cmd_jog(
     target: Annotated[str, typer.Argument(help="单路通道：P1 / P2（气泵）或 V1 / V2（电磁阀）")],
-    ms: Annotated[int, typer.Argument(help="点动时长（毫秒，范围 1..10000）")] = 1500,
-    port: Annotated[str | None, typer.Option("-p", "--port", help="直连串口路径")] = None,
+    ms: Annotated[int, typer.Argument(help="点动时长（毫秒，1..10000）")] = 800,
+    host: Annotated[str | None, typer.Option("--host", help="通过 Wi-Fi HTTP 发送")] = None,
+    port: Annotated[str | None, typer.Option("-p", "--port", help="通过 USB 串口发送")] = None,
 ) -> None:
-    """单路点动核对接线（直连串口发送 TEST P1|P2|V1|V2 <ms>）。"""
+    """单路隔离点动核对接线。"""
     norm = target.strip().upper()
     if norm not in VALID_JOG_TARGETS:
         typer.echo(f"错误：无效通道 {target!r}，可选值：{', '.join(VALID_JOG_TARGETS)}", err=True)
@@ -467,14 +602,113 @@ def cmd_jog(
         typer.echo("错误：点动时长必须在 1..10000 ms 之间。", err=True)
         raise typer.Exit(code=2)
 
+    body = {"target": norm, "ms": ms}
+    if host:
+        code, resp = _http_request(host, "/api/v1/test", body)
+        typer.echo(json.dumps(resp, ensure_ascii=False))
+        raise typer.Exit(code=0 if code == 200 else 1)
+
     chosen, ser = _open_serial(port)
-    wait_sec = min(11.0, ms / 1000.0 + 0.6)
     with ser:
-        _serial_handshake(ser)
-        state, lines = _serial_send_and_read(ser, f"TEST {norm} {ms}", wait=wait_sec)
-    typer.echo(f"已执行单路点动 TEST {norm} {ms}（via serial {chosen}）")
+        ack, state, lines = _serial_send_json(ser, {"cmd": "test", **body})
+    typer.echo(f"已执行单路点动 {norm} {ms}ms (serial={chosen})")
+    if ack is not None:
+        typer.echo(json.dumps(ack, ensure_ascii=False))
+    elif state is not None:
+        typer.echo(_format_status(state, source=f"serial ({chosen})"))
+    elif lines:
+        typer.echo("\n".join(lines))
+    if ack is not None and "err" in ack:
+        raise typer.Exit(code=1)
+
+
+@app.command("config")
+def cmd_config(
+    pick_ms: Annotated[int | None, typer.Option("--pick-ms", help="默认吸取保持时长（ms，0=持续保持）")] = None,
+    drop_ms: Annotated[int | None, typer.Option("--drop-ms", help="默认放气脉冲时长（ms）")] = None,
+    watchdog_ms: Annotated[int | None, typer.Option("--watchdog-ms", help="看门狗超时（ms，0=关，非0>=6000）")] = None,
+    mode: Annotated[str | None, typer.Option("--mode", help="输出模式：servo / digital")] = None,
+    host: Annotated[str | None, typer.Option("--host", help="通过 Wi-Fi HTTP 下发")] = None,
+    port: Annotated[str | None, typer.Option("-p", "--port", help="通过 USB 串口下发")] = None,
+) -> None:
+    """修改并持久化设备参数到 ESP32 NVS。"""
+    body: dict[str, Any] = {}
+    if pick_ms is not None:
+        if pick_ms < 0:
+            typer.echo("错误：pick-ms 不能为负数。", err=True)
+            raise typer.Exit(code=2)
+        body["pick_ms"] = pick_ms
+    if drop_ms is not None:
+        if drop_ms < 0:
+            typer.echo("错误：drop-ms 不能为负数。", err=True)
+            raise typer.Exit(code=2)
+        body["drop_ms"] = drop_ms
+    if watchdog_ms is not None:
+        if watchdog_ms < 0:
+            typer.echo("错误：watchdog-ms 不能为负数。", err=True)
+            raise typer.Exit(code=2)
+        body["watchdog_ms"] = watchdog_ms
+    if mode is not None:
+        m = mode.strip().lower()
+        if m not in ("servo", "digital"):
+            typer.echo("错误：mode 只能是 servo 或 digital。", err=True)
+            raise typer.Exit(code=2)
+        body["mode"] = m
+
+    if not body:
+        typer.echo("错误：请至少提供一个要修改的参数（--pick-ms / --drop-ms / --watchdog-ms / --mode）。", err=True)
+        raise typer.Exit(code=2)
+
+    if host:
+        code, resp = _http_request(host, "/api/v1/config", body)
+        typer.echo(json.dumps(resp, ensure_ascii=False))
+        raise typer.Exit(code=0 if code == 200 else 1)
+
+    chosen, ser = _open_serial(port)
+    with ser:
+        ack, state, _ = _serial_send_json(ser, {"cmd": "config", **body})
+    if ack is not None:
+        typer.echo(json.dumps(ack, ensure_ascii=False))
     if state is not None:
-        typer.echo(_format_status({"port": chosen, "connected": True, "ready": True, **state}, source=f"serial ({chosen})"))
+        typer.echo(_format_status(state, source=f"serial ({chosen})"))
+    if ack is not None and "err" in ack:
+        raise typer.Exit(code=1)
+
+
+@app.command("wifi")
+def cmd_wifi(
+    ssid: Annotated[str | None, typer.Argument(help="目标 Wi-Fi SSID（传 --reset 时可省略）")] = None,
+    password: Annotated[str | None, typer.Argument(help="目标 Wi-Fi 密码（开放网络可省略）")] = None,
+    hostname: Annotated[str | None, typer.Option("--hostname", help="可选自定义 mDNS 主机名（不含 .local）")] = None,
+    reset: Annotated[bool, typer.Option("--reset", help="清空 NVS Wi-Fi 凭证并切入 AP 配网热点")] = False,
+    host: Annotated[str | None, typer.Option("--host", help="通过 Wi-Fi HTTP 配置")] = None,
+    port: Annotated[str | None, typer.Option("-p", "--port", help="通过 USB 串口配置")] = None,
+) -> None:
+    """配置设备 Wi-Fi 凭证（写入 NVS）或重置为 AP 配网模式。"""
+    if reset:
+        body: dict[str, Any] = {"action": "reset"}
+    else:
+        if not ssid:
+            typer.echo("错误：请提供 SSID，或传入 --reset 重置 Wi-Fi。", err=True)
+            raise typer.Exit(code=2)
+        body = {"action": "set", "ssid": ssid}
+        if password is not None:
+            body["password"] = password
+        if hostname:
+            body["hostname"] = hostname
+
+    if host:
+        code, resp = _http_request(host, "/api/v1/wifi", body)
+        typer.echo(json.dumps(resp, ensure_ascii=False))
+        raise typer.Exit(code=0 if code == 200 else 1)
+
+    chosen, ser = _open_serial(port)
+    with ser:
+        ack, _, lines = _serial_send_json(ser, {"cmd": "wifi", **body}, expect_state=False)
+    if ack is not None:
+        typer.echo(json.dumps(ack, ensure_ascii=False))
+        if "err" in ack:
+            raise typer.Exit(code=1)
     elif lines:
         typer.echo("\n".join(lines))
 

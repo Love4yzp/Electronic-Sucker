@@ -1,749 +1,136 @@
-# 电子吸盘浏览器控制器 — 架构设计文档
+# Electronic-Sucker v3.0 — 系统架构与安全设计文档
 
-> 用浏览器网页点「吸取 / 放下」，通过 Seeed Studio XIAO ESP32 系列 + Grove 16-Channel PWM Driver (PCA9685) 控制电子吸盘与电磁阀完成取放料动作。
+> 基于 Seeed Studio XIAO ESP32（C3 / S3 / C6）与 Grove 16-Channel PWM Driver (PCA9685) 的纯 **ESP-IDF v5.5+**、协议优先（Protocol-First）多区真空末端执行器固件架构。
 
 | | |
 |---|---|
 | 所属团队 | Seeed Solution |
-| 硬件 | Seeed Studio XIAO ESP32 系列（C3 / S3 / C6）+ Grove 16-Channel PWM Driver (PCA9685) + 电子吸盘（气泵）+ 电磁阀 |
-| 固件工具链 | PlatformIO（Arduino 框架，支持 `xiao_esp32c3` / `xiao_esp32s3` / `xiao_esp32c6` 及 `native` 宿主机单测） |
-| 运行环境 | Linux / macOS / Windows + Python 3.10+（`uv` 管理 `pyserial` + `typer`）+ Chrome/Chromium/Safari |
+| 硬件 | Seeed Studio XIAO ESP32（C3 / S3 / C6）+ Grove 16-Channel PWM Driver (PCA9685, `0x7F`, 25 MHz `EXTCLK`) + 双区气泵与电磁阀 |
+| 固件框架 | 原生 **ESP-IDF v5.5+**（CMake + `idf.py` + `Kconfig`），零 Arduino / 第三方 Arduino 库依赖 |
+| 接入协议 | 四端同构 JSON（USB Serial/JTAG、板载 UART1、Wi-Fi WebSocket、Wi-Fi HTTP REST），详见 [docs/protocol.md](protocol.md) |
+| 研发工具链 | Python 3.10+（`uv` 管理 `typer` + `pyserial`，入口 `uv run sucker`）+ 宿主机 CMake/CTest |
 
 ---
 
-## 目录
+## 1. 系统定位与总体拓扑
 
-1. [项目概述](#1-项目概述)
-2. [硬件层](#2-硬件层)
-3. [系统架构](#3-系统架构)
-4. [端到端运行逻辑](#4-端到端运行逻辑)
-5. [固件设计](#5-固件设计)
-6. [桥接服务设计](#6-桥接服务设计)
-7. [前端设计](#7-前端设计)
-8. [关键设计决策记录](#8-关键设计决策记录)
-9. [缺陷记录](#9-缺陷记录)
-10. [测试体系与验证结果](#10-测试体系与验证结果)
-11. [部署与使用](#11-部署与使用)
-12. [扩展指南、已知限制与后续计划](#12-扩展指南已知限制与后续计划)
+本项目聚焦于**独立运行的 XIAO ESP32 固件与开放通信协议**——不依赖宿主机常驻桥接进程，不内置前端控制面板。外部机械臂工控机、`reCamera`、PLC、脚本或第三方自建状态监控页直接按 [docs/protocol.md](protocol.md) 接入。
+
+```text
+  有线工控机 / CLI        ──(USB Serial/JTAG, 10ms 写超时)──┐
+  嵌入式主控 (reCamera)   ──(板载 UART1 D6/D7, RX 上拉)    ──┼──▶  FreeRTOS cmdQueue
+  无线联控 / 第三方看板   ──(Wi-Fi HTTP /api/v1/* & /ws)   ──┘           │
+                                                                         ▼
+                                                    ┌──────────────────────────────────┐
+                                                    │  Control Task (高优先级 prio=10)  │
+                                                    │  唯一独占 sucker_core + PCA9685   │
+                                                    │  单播 ACK · 广播 state/watchdog   │
+                                                    └────────────────┬─────────────────┘
+                                                                     │ I2C 400kHz (0x7F, 25MHz EXTCLK)
+                                                                     ▼
+                                                    Grove PCA9685 (50Hz 舵机式 PWM / Digital)
+                                                    ├─ Zone 1: CH0(P1) 气泵1 · CH2(P3) 电磁阀1
+                                                    └─ Zone 2: CH1(P2) 气泵2 · CH3(P4) 电磁阀2
+```
 
 ---
 
-## 1. 项目概述
+## 2. 硬件层与板级映射
 
-### 1.1 要解决的问题
+### 2.1 XIAO 全系 GPIO 与硬件差异（单一配置源：`firmware/sdkconfig.defaults.<target>` + `Kconfig.projbuild`）
 
-厂家提供的参考代码把动作时序**写死在 `setup()` 里**，上电后只能自动循环 10 次
-（吸 1 秒 → 放 0.8 秒），既不能手动触发，也不能和上层业务联动。
+| 硬件资源 | `XIAO ESP32C3` | `XIAO ESP32S3`（推荐主力） | `XIAO ESP32C6` | 说明 |
+|---|---|---|---|---|
+| **核心 / RAM** | 单核 RISC-V / 400 KB | 双核 Xtensa / 512 KB | 单核 RISC-V / 512 KB | 三目标共享同一份 ESP-IDF 源码 |
+| **Grove I2C** | `SDA=GPIO6, SCL=GPIO7` | `SDA=GPIO5, SCL=GPIO6` | `SDA=GPIO22, SCL=GPIO23` | 接 Grove PCA9685 (`0x7F`) |
+| **板载 UART1 (`D6/D7`)** | `TX=GPIO21, RX=GPIO20` | `TX=GPIO43, RX=GPIO44` | `TX=GPIO16, RX=GPIO17` | `RX` 强制 `GPIO_PULLUP_ONLY` 防悬空杂波 |
+| **USB 通道** | 原生 USB Serial/JTAG | 原生 USB Serial/JTAG | 原生 USB Serial/JTAG | 独立于 UART1，不占 TinyUSB RAM |
+| **重置键 (`BOOT`)** | `GPIO9`（低有效） | `GPIO0`（低有效） | `GPIO9`（低有效） | 启动后复用为长按 3s Wi-Fi 重置键 |
+| **用户 LED** | 无（`-1`） | `GPIO21`（低亮） | `GPIO15`（低亮） | 任意气泵开启时点亮 |
+| **Wi-Fi 天线** | **必须接外置 U.FL 天线** | **必须接外置 U.FL 天线** | 板载陶瓷（`GPIO3=0, GPIO14=0`） | C6 在 `board_init()` 中显式初始化 RF 开关 |
 
-本项目采用**常驻命令驱动**控制架构：XIAO ESP32 固件上电待命，由网页或串口客户端发指令决定何时吸、何时放。
+### 2.2 PCA9685 通道映射与接线（单一配置源：[firmware/components/sucker_core/include/sucker/config.h](file:///home/spencer/Projects/Electronic-Sucker/firmware/components/sucker_core/include/sucker/config.h)）
 
-### 1.2 成品形态
-
-打开 `http://127.0.0.1:8787`，界面上有：
-
-- **吸取** / **放下** 两个大按钮，以及红色**急停**
-- 顶部三个状态灯：服务 / 串口 / 设备
-- 两盏实时状态灯：吸盘（气泵）、电磁阀
-- 参数面板：吸取保持时长、放气脉冲时长、看门狗超时、输出模式
-- 运行日志
-
-### 1.3 分层的职责
-
-| 层 | 路径 | 职责 |
-|---|---|---|
-| 硬件 | — | Grove PCA9685 接收 I2C 指令输出 50 Hz 舵机式 PWM，驱动气泵与电磁阀 |
-| 固件 | `firmware/` | PlatformIO 工程：`sucker_core`（协议/状态机/看门狗）+ `pca9685_driver`（I2C 驱动与上电清零） |
-| 控制台 CLI | `host/cli.py` | 跨平台 Typer 统一命令入口（`sucker`）：固件编译/烧录/监视、前台 Web 启动、串口扫描、状态查看与快捷控制 |
-| 桥接 | `host/bridge/bridge.py` | 串口收发、HTTP/SSE 服务、自动重连、心跳 |
-| 前端 | `host/web/index.html` | 交互界面、实时状态渲染 |
-
----
-
-## 2. 硬件层
-
-### 2.1 接线
-
-1. **XIAO ESP32 ↔ Grove 16-Channel PWM Driver (PCA9685)**：通过 Grove I2C（`SDA` / `SCL` / `3V3` / `GND`）直连。
-   Grove PCA9685 模块硬件地址引脚默认拉高，**默认 I2C 地址为 `0x7F`**，且板载 **25.000 MHz** 外部有源晶振接至 `EXTCLK`（区别于通用无外部晶振的 `0x40` PCA9685 模块；如需兼容通用板，改 `firmware/include/config.h` 或传编译宏 `-DPCA9685_I2C_ADDR=0x40 -DPCA9685_USE_EXTCLK=0`）。
-2. **PCA9685 通道映射**（单一配置源 `firmware/include/config.h`；注意 Grove PCB 丝印为 1-based `P1~P16`，固件通道为 0-based `CH0~CH15`）：
-
-| 软件通道（板载丝印） | 接到 | 信号含义 |
-|---|---|---|
-| **CH0（`P1`）** | 吸盘 1 — **吸（气泵 1）**信号线 | `2400 us` (180°) = 吸，`544 us` (0°) = 停 |
-| **CH1（`P2`）** | 吸盘 2 — **吸（气泵 2）**信号线 | 与 CH0（`P1`）完全同步 |
-| **CH2（`P3`）** | 吸盘 1 — **放（电磁阀 1）**信号线 | `2400 us` (180°) = 进气放料，`544 us` (0°) = 关 |
-| **CH3（`P4`）** | 吸盘 2 — **放（电磁阀 2）**信号线 | 与 CH2（`P3`）完全同步 |
-| **GND** | 外部电源负极 | **必须共地** |
-
-气泵与电磁阀由**外部电源独立供电**，Grove 排针靠板边 `P1~P16` 为信号线、中间 `5V` 为蓝色 `Power In` 外接电源、靠内为 `GND`；若执行器自带独立供电，只接信号线和 `GND` 共地，不要把两路 5V 并在一起。
-
-> **双路接线提醒（按功能分组，不是按吸盘成对）**：默认配置把两路「吸（气泵）」放在 `P1/P2`（`CH0/CH1`），两路「放（电磁阀）」放在 `P3/P4`（`CH2/CH3`），逻辑上保持同步动作。切勿将单个吸盘的一吸一放插在相邻的 `P1+P2`，否则 `PICK` 会让气泵与放气阀同时打开导致无吸力；装机后可用 `TEST P1/P2/V1/V2 1500` 逐路点动核对。
-> 后续增加通道或改通道顺序只需修改 `firmware/include/config.h` 中的 `N_PUMP` / `N_VALVE` 与通道数组。注意两套设备同时启动会让电源峰值电流接近翻倍，务必确认外部电源余量足够。
-
-### 2.2 控制信号原理：为什么是 50 Hz 舵机式 PWM 而不是普通高低电平
-
-厂家模块的控制输入是**舵机式 PWM 信号**（周期 20 ms / 50 Hz，脉宽 `544 us` ~ `2400 us` 对应原 Arduino `Servo.write(0)` ~ `Servo.write(180)`），而不是简单的高低电平。
-
-使用 PCA9685 后：
-- `servo` 模式（默认）：50 Hz 周期，通过 `writeMicroseconds()` 输出 `2400 us`（开）/ `544 us`（关），与原 `Servo.h` 波形一致；
-- `digital` 模式（兼容继电器/MOS 两线通断模块）：使用 PCA9685 硬件 FULL-ON（`setPWM(ch, 4096, 0)`）与 FULL-OFF（`setPWM(ch, 0, 4096)`）。
-
-### 2.3 PCA9685 独立寄存器安全特性
-
-与 MCU 直接驱动 GPIO 不同，**PCA9685 是外部独立芯片**：若 XIAO ESP32 发生软件复位或异常重启，而 PCA9685 仍有供电，它会继续保持复位前的最后一次 PWM 输出。
-因此固件 `setup()` 的第一步必须在初始化串口之前就通过 I2C 探测 PCA9685 并将 **16 个通道全部置为硬件 FULL-OFF**，且严禁 `while (!Serial)` 无限阻塞。
-
-### 2.4 供电要求（最重要的一条）
-
-气泵和电磁阀的工作电流通常在 **300 mA ~ 1 A**，远超 XIAO ESP32 与 USB 口供电余量。
-
-- ✅ 外部电源独立供电，GND 与 XIAO / PCA9685 共地
-- ❌ **绝对不要**从 XIAO ESP32 的 5V/3V3 引脚给气泵/电磁阀供电
-
----
-
-## 3. 系统架构
-
-### 3.1 分层图
-
-```
-┌──────────────────────────────────────────────┐
-│  浏览器网页  host/web/index.html              │
-│  吸取 / 放下 / 急停 · 状态灯 · 参数 · 日志      │
-└───────────────┬──────────────────────────────┘
-                │  HTTP (REST)  +  SSE (实时推送)
-                │  绑定 127.0.0.1:8787，局域网不可访问
-┌───────────────▼──────────────────────────────┐
-│  桥接服务  host/bridge/bridge.py              │
-│  ├─ HTTP 线程池（ThreadingHTTPServer）         │
-│  └─ 串口线程（收发 / 状态机 / 心跳 / 重连）      │
-└───────────────┬──────────────────────────────┘
-                │  USB-CDC 串口 115200 8N1，文本行协议
-                │  /dev/ttyACM* (Linux) / /dev/cu.usbmodem* (macOS)
-┌───────────────▼──────────────────────────────┐
-│  固件  firmware/ (PlatformIO + XIAO ESP32)    │
-│  sucker_core（协议/状态机/看门狗）+ PCA9685 驱动│
-└───────────────┬──────────────────────────────┘
-                │  I2C (0x7F) → 50 Hz 舵机式 PWM（2400 us / 544 us）
-┌───────────────▼──────────────────────────────┐
-│  CH0+CH1 吸盘（气泵）×2   CH2+CH3 电磁阀 ×2   │
-└──────────────────────────────────────────────┘
-```
-
-### 3.2 一次点击经过的全部环节
-
-```
-用户点「吸取」
-  → 前端 fetch POST /api/pick {pick_ms: 0}
-  → 桥接 HTTP 线程：bridge.command("PICK 0")
-  → 串口线程写入 "PICK 0\n"
-  → 固件 handleLine()：先关电磁阀 → 开气泵 → 置 pumpOffAt
-  → PCA9685 50 Hz writeMicroseconds(2400) 输出 PWM
-  → 气泵启动，吸住物体
-  → 固件回 "{\"ok\":\"PICK\"}" 和 "{\"ev\":\"state\",\"pump\":1,...}"
-  → 桥接串口线程解析，更新 state，通过 SSE 广播
-  → 前端收到，吸盘状态灯变绿、按钮进入激活态
-```
-
-### 3.3 技术选型对比
-
-| 方案 | 优点 | 缺点 | 结论 |
+| 软件通道（Grove 丝印） | 所属分区 | 接到 | `servo` 模式信号 |
 |---|---|---|---|
-| **Python 桥接（选用）** | 仅依赖 `pyserial`（HTTP/SSE 用标准库）；跨浏览器通用；安全兜底在网页之外；支持自动重连、心跳与日志 | 多一个常驻进程 | **选用** |
-| 浏览器 Web Serial API | 彻底无后端，一个静态页面即可 | 仅 Chrome/Edge；兜底逻辑只能在前端，页面一崩就失控；需要 secure context | 备选 |
-| Node.js + serialport | 生态好 | 需要 npm 安装原生模块并编译 | 未采用 |
+| **CH0（`P1`）** | Zone 1 | 吸盘 1 — **气泵 1** | `2400 us` = 开，`544 us` = 关 |
+| **CH1（`P2`）** | Zone 2 | 吸盘 2 — **气泵 2** | `2400 us` = 开，`544 us` = 关 |
+| **CH2（`P3`）** | Zone 1 | 吸盘 1 — **电磁阀 1** | `2400 us` = 进气放料，`544 us` = 关 |
+| **CH3（`P4`）** | Zone 2 | 吸盘 2 — **电磁阀 2** | `2400 us` = 进气放料，`544 us` = 关 |
+| **GND** | 公共 | 外部电源负极 | **必须共地** |
 
-选 Python 的决定性因素是：**安全兜底必须在网页之外**。
-气泵长时间空转是会烧的，把「断线自动关」的逻辑放在前端不可靠。
+> **按功能分组接线**：两路气泵接 `P1/P2`，两路电磁阀接 `P3/P4`，与 v2.0 硬件接线完全兼容。支持通过 `"ch": "all" | 1 | 2` 同步或分区独立控制。
+> **供电要求**：气泵/电磁阀必须由独立外部直流电源供电（严禁从 XIAO 5V/USB 取电）；Wi-Fi TX 峰值电流叠加感性启动浪涌时，建议在 XIAO 5V 供电端并联 ≥ 470 uF 电解 + 0.1 uF 陶瓷退耦电容防欠压复位（Brownout）。
 
 ---
 
-## 4. 端到端运行逻辑
+## 3. 固件分层设计
 
-### 4.1 启动：从上电到网页可用
-
-```
-① 上电 / 复位
-   固件 setup()：
-     - 先调用 g_ctrl.begin() 通过 I2C 将 PCA9685 全部 16 通道置为硬件 FULL-OFF（避免一插电或复位就吸住）
-     - Serial.begin(115200) 并设置 Serial.setTxTimeoutMs(10)（防 USB 拔线阻塞主循环）
-     - 打印 "READY"、"{"ev":"boot",...}"、状态 JSON
-
-② 启动桥接服务  uv run sucker web（或 uv run host/bridge/bridge.py）
-   - 扫描可用串口（优先 ttyACM / usbmodem / wchusbserial，支持 Linux / macOS / Windows）
-   - 打开串口并握手：发送 "PING"，收到 "READY" 或 "PONG" 任一即视为就绪
-   - 下发持久化配置：SET pick_ms / drop_ms / watchdog，再 MODE
-   - 进入主循环：读串口 + 每 1.5 秒发一次 PING 心跳
-
-③ 浏览器打开  http://127.0.0.1:8787
-   - GET /api/status 拉一次全量状态并渲染
-   - 建立 SSE 连接 GET /api/events，之后由服务端主动推
-```
-
-握手同时认 `READY` 和 `PONG`：原生 USB-CDC 或非 DTR 复位开发板打开串口时不会触发重启打印 `READY`，补发 `PING` 认 `PONG` 可兼容所有板型。
-
-### 4.2 时序：点击「吸取」
-
-| 时刻 | 前端 | 桥接 | 固件 |
-|---|---|---|---|
-| T+0 | `POST /api/pick {pick_ms:0}` | 收到，记日志 | |
-| T+1ms | | 写 `PICK 0\n` | |
-| T+3ms | | | `doPick(0)`：**先 `setValve(false)`**（否则真空被破坏）→ `setPump(true)` |
-| T+4ms | | | `pumpOffAt = 0`（`pick_ms = 0` 表示一直保持） |
-| T+5ms | | | 回 `{"ok":"PICK"}` + `{"ev":"state","pump":1,...}` |
-| T+8ms | SSE 收到状态 | 解析并广播 | |
-| T+10ms | 吸盘灯变绿、按钮进入 `.live` 激活态 | | |
-
-**为什么先关电磁阀**：如果电磁阀开着，气路和大气连通，气泵抽不出真空，吸不住东西。
-
-### 4.3 时序：点击「放下」
-
-| 时刻 | 前端 | 桥接 | 固件 |
-|---|---|---|---|
-| T+0 | `POST /api/drop {drop_ms:800}` | 写 `DROP 800\n` | |
-| T+3ms | | | `doDrop(800)`：**先 `setPump(false)`** → `setValve(true)` |
-| T+4ms | | | `valveOffAt = millis() + 800` |
-| T+803ms | | | 主循环检测到期 → `setValve(false)` → 上报 `valve:0` |
-
-**为什么先关气泵**：先停泵再开阀，避免泵在放气的同时还在抽，动作干净。
-
-**为什么是脉冲而不是常开**：电磁阀只是用来「进气破除真空」，放完料就没用了。
-常开既费电又会让阀体发热。默认 800 ms 与厂家参考代码一致（实测 797 ms）。
-
-### 4.4 时序：急停
-
-三种触发方式：点按钮、按 `Esc`、桥接服务收到 SIGINT/SIGTERM（Ctrl+C 退出）。
-
-前端只是发 `POST /api/stop`；真正兜底的是固件和桥接服务退出时的 `STOP`。
-
-### 4.5 状态回传链路
-
-固件**只在状态发生变化时**主动上报，不用前端轮询：
-
-```
-固件 reportState()  ──串口──▶  桥接 _handle_line()  ──SSE──▶  前端 applyState()
+```text
+firmware/
+├── CMakeLists.txt & partitions.csv           # 4 MB 兼容分区表（nvs 24KB + factory 3MB）
+├── sdkconfig.defaults                        # 公共默认：HTTPD_WS=y、关闭串口日志污染、1000 Hz FreeRTOS
+├── sdkconfig.defaults.{esp32c3,s3,c6}        # 三板型硬件引脚与 WS 并发上限预设
+├── sdkconfig.local.defaults.example          # 本地私有 Wi-Fi 默认凭证模板（真实 .local.defaults 已 gitignore）
+├── components/
+│   ├── sucker_core/                          # 纯 C++17 核心（零 ESP-IDF 依赖、零堆分配、100% 宿主机单测）
+│   │   ├── controller.{h,cpp}                # 多区独立互锁/计时、看门狗、单路点动、NVS 脏检查、传感器预留
+│   │   └── protocol.{h,cpp}                  # 四端同构 JSON + 文本兼容解析器、单播 ACK / 广播 Event
+│   └── pca9685/                              # 原生 driver/i2c_master 驱动（上电单字节 FULL-OFF + 25MHz EXTCLK）
+├── main/
+│   ├── app_main.cpp                          # 启动顺序编排 + 高优先级 Control Task
+│   ├── board.{h,cpp}                         # LED、BOOT 键 3s 长按去抖、C6 RF 开关、MAC 派生 ID
+│   ├── nvs_store.{h,cpp}                     # 参数与 Wi-Fi 凭证 NVS 持久化（含 cleared 防重置回退标记）
+│   ├── serial_io.{h,cpp}                     # USB Serial/JTAG (10ms 写超时) + UART1 (RX 上拉)
+│   ├── net_manager.{h,cpp}                   # STA / AP / APSTA 状态机 + WIFI_PS_NONE + mDNS + 空闲防踢线
+│   ├── captive_dns.{h,cpp}                   # 仅 AP 态运行的 UDP:53 Captive Portal DNS 劫持
+│   └── http_server.{h,cpp}                   # 原生 esp_http_server：/api/v1/* 同步 RPC + /ws + AP 态 1KB 配网页
+└── host_test/                                # 宿主机 CMake + CTest（-Wall -Wextra -Werror -Wpedantic）
 ```
 
-上报去重：固件用 `lastReportedPump` / `lastReportedValve` + `stateDirty` 标志，
-避免每轮循环都刷同样内容。
+---
 
-前端还有一层降级：SSE 断了就自动切到每 1.5 秒轮询 `/api/status`，
-且 `EventSource` 自身会重连。
+## 4. 六条核心安全防线
 
-### 4.6 异常路径
+1. **上电第一行硬件清零**：`app_main()` 在初始化串口和 Wi-Fi 之前先调用 `g_ctrl.begin()`，通过 I2C 直接单字节写 PCA9685 `ALLLED_ON_H=0x00`、`ALLLED_OFF_H=0x10`（不依赖 `MODE1.AI`），彻底消除 MCU 复位后的残留输出窗口。
+2. **单任务独占 I2C + HTTP 引用计数同步 RPC**：USB、UART1、HTTP、WebSocket 全部只向 `cmdQueue` 投递 `CmdRequest`；仅高优先级 `Control Task` 独占访问 `Controller` 与 `Pca9685Driver`。HTTP 请求通过堆分配、自旋锁引用计数的 `HttpReplyCtx` 等待真实执行结果（典型 < 2 ms，超时 500 ms 返回 `503`），既绝不返回假 `200`，又彻底杜绝超时后栈帧 UAF。
+3. **看门狗防下溢 + 只读查询绝不喂狗**：
+   - `Control Task` 严格遵守「排空队列 → 采样 `now = board_now_ms()` → `int32_t` 有符号时间差比较」；
+   - 看门狗非 0 值经 `Controller::clampWatchdog()` 强制钳位 `>= 6000 ms`（NVS 启动恢复时二次校验）；
+   - `GET /api/v1/status`、`{"cmd":"status"}`、`STATUS` 以及畸形/非法指令**绝不调用 `touch()`**，防止外部监控看板轮询掩盖控制端宕机。
+4. **串口协议流零污染 & 防拔线阻塞**：`sdkconfig.defaults` 关闭控制台与启动日志向串口输出，确保 USB Serial/JTAG 与 UART1 仅有纯净 JSON/协议行；USB 写固定 `10 ms` 超时；行缓冲 `256 B` 溢出时丢弃至行尾并回 `{"err":"line_too_long"}`。
+5. **Wi-Fi 配网三板斧与 AP 防踢线**：
+   - 无凭证进纯 `AP`（`Sucker-<MAC后4位>` / `192.168.4.1` + Captive Portal DNS + ~1 KB 配网表单）；
+   - 有凭证但 10 s 连不上自动进 `AP+STA` 救援模式；**仅当 `ap_clients == 0` 且 `!ctrl.anyOutputActive()` 时**才每 30 s 后台重连 STA 或收敛回纯 STA，绝不在工作中踢线；
+   - 长按 `BOOT` 键 3 s 先 `stop()` 全停泵阀，再写 NVS `cleared=1`（防止重启回退编译期默认 SSID）并拉起 AP 热点；
+   - STA 连上后调用 `esp_wifi_set_ps(WIFI_PS_NONE)` 消除省电抖动。
+6. **并发限流与 Flash 写保护**：WebSocket 并发数按板型 Kconfig 限制（C3=2, C6=3, S3=4），满额淘汰最旧连接；NVS 写入前做值比对，未变更不擦写 Flash；私有默认 Wi-Fi 凭证仅通过 `.gitignore` 忽略的 `firmware/sdkconfig.local.defaults` 本地注入。
 
-| 异常 | 后果 | 兜底机制 |
+---
+
+## 5. 关键缺陷与工程教训记录
+
+1. **看门狗无符号下溢**：`now` 必须在消费完命令后采样，且使用 `static_cast<int32_t>(now - lastCmdAt_)` 比较，避免跨毫秒下溢误触发（由 `host_test` 与 `device_test.py` 40 轮压测守卫）。
+2. **测试断言误报**：状态报文自带 `"watchdog_ms"` 字段，断言看门狗触发必须精确匹配 `"ev":"watchdog"`。
+3. **`esp_http_server` 自定义 `close_fn` 导致 socket 泄漏**：在 `httpd_config_t` 设置自定义 `close_fn` 后，ESP-IDF 不再自动关闭底层 fd；回调内必须显式调用 `close(sockfd)`，否则连续 7 次 HTTP 短连接后耗尽连接池触发 `Connection reset by peer`（由 `tests/hil/device_test.py` 15 次连续短连接回归测试守卫）。
+4. **纯 ESP-IDF 下 XIAO UART0 控制台冲突**：XIAO C3/S3/C6 的 `D6/D7` 同时是默认 `UART0` 引脚；必须设 `CONFIG_ESP_CONSOLE_NONE=y` 避免启动日志同时污染 USB Serial/JTAG 与外接 `UART1`。
+
+---
+
+## 6. 测试与验证体系
+
+| 层级 | 命令 | 覆盖范围 |
 |---|---|---|
-| 网页崩溃 / 关闭 | 设备保持当前状态（有意设计，避免误关网页掉件） | 需要时点「急停」 |
-| 桥接服务崩溃（`kill -9`） | 心跳停止 | **固件看门狗**在超时后自动关闭全部输出 |
-| 电脑休眠 | 心跳停止 | 同上 |
-| USB 线拔掉 | 串口消失 | 固件看门狗；桥接服务每 2 秒重连，插回即恢复 |
-| 串口被其他监视器占用 | 桥接服务打不开端口 | 日志给出明确提示，每 2 秒重试 |
-| 开发板未烧固件 | 收不到 `READY`/`PONG` | 握手超时后继续尝试，界面「设备」灯不亮 |
+| 宿主机核心单测 | `uv run sucker test-core` | 分区互锁、独立定时、`ms` 省略 vs `0`、`status`/非法输入不喂狗、看门狗下溢/回绕、NVS 脏检查、单播/广播隔离、JSON 边界与转义、传感器预留 |
+| CLI 单元测试 | `uv run -m unittest discover -s tests/unit -v` | `idf.py` 多目标构建与本地覆盖注入、目标别名校验、HTTP/串口控制与配网、错误退出码 |
+| 全板型固件编译 | `uv run sucker build -t esp32c3 -t esp32s3 -t esp32c6` | C3 / S3 / C6 三目标零错误编译与 Flash/RAM 水位核验 |
+| 真机 HIL 压测 | `uv run tests/hil/device_test.py --all` | USB 40 轮压测 + HTTP 15 连发无泄漏回归 + WS 40 轮双向压测 + 真机只读轮询不喂狗 6 s 自动停泵实测 |
 
 ---
 
-## 5. 固件设计
+## 7. 演进规划指针
 
-工程目录：`firmware/`（独立 PlatformIO 工程，采用 Arduino 框架，支持多款 XIAO ESP32 板型切换编译与 `native` 宿主机单测）。
+- v3.0 架构迁移提案与里程碑记录见 [docs/plans/2026-12-01-v3-espidf-refactor.md](plans/2026-12-01-v3-espidf-refactor.md)。
+- 远期储备：负压传感器物理闭环（复用已预留的 `sensor` 字段）、末端机械法兰 `STEP/STL` 归档。
 
-### 5.1 模块分层
-
-- `firmware/platformio.ini`：定义 `xiao_esp32c3`（默认）、`xiao_esp32s3`、`xiao_esp32c6`（`pioarduino` Arduino-ESP32 3.x）和 `native`（Unity 宿主机测试）四个环境。
-- `firmware/include/config.h`：单一硬件配置源（I2C 地址 `0x7F`、25.000 MHz `EXTCLK` 外部晶振与 `calcPca9685Prescale()`、50 Hz 脉宽 `544/2400 us`、`CH_PUMP = {0, 1}`、`CH_VALVE = {2, 3}`、默认时长与 `MIN_WATCHDOG_MS = 6000`）。
-- `firmware/include/output_driver.h`：底层输出抽象接口，解耦状态机与 PCA9685 I2C，实现零硬件 mock 单测。
-- `firmware/lib/sucker_core/`：纯 C++ 核心（`Controller` 状态机 + `Protocol` 串口协议），零 `Arduino.h` 依赖，强制看门狗 6000 ms 非零下限并修复了旧版 `TEST` 回包 JSON 引号缺陷。
-- `firmware/src/pca9685_driver.h/.cpp`：Grove PCA9685 I2C 驱动实现（唤醒前先单字节写 `ALLLED_ON_H`/`ALLLED_OFF_H` 硬件全关并探测地址、启用 25 MHz `EXTCLK` + 50 Hz `prescale=121`、检查 `pwm_.begin()` 返回值、支持舵机脉宽与 FULL-ON/FULL-OFF 数字模式）。
-- `firmware/src/main.cpp`：上电先关断 PCA9685 再初始化 USB-CDC 串口（配 `Serial.setTxTimeoutMs(10)` 防拔线阻塞 `loop()`）。
-
-### 5.2 主循环执行顺序（守住 §9.1 防线）
-
-```cpp
-void loop() {
-  // ① 串口收行（会更新 lastCmdAt）
-  while (Serial.available() > 0) { ... g_proto.handleLine(g_lineBuf, millis()); ... }
-
-  // ② 取当前时间 —— 必须在 ① 之后！
-  const uint32_t now = millis();
-
-  // ③ 定时关断（单路测试 / 吸取计时 / 放气脉冲）与看门狗兜底（int32_t 有符号时间差）
-  const sucker::TickResult res = g_ctrl.tick(now);
-  ...
-  // ④ 状态变化主动上报
-  g_proto.emitState(now, false);
-}
-```
-
-### 5.3 串口协议
-
-115200 8N1，命令以 `\n` 结尾，不区分大小写，与原 v1.1 协议完全兼容。
-
-| 命令 | 参数 | 作用 |
-|---|---|---|
-| `PICK` | `[ms]` | 两路吸盘同时开；`ms > 0` 到点自动关，缺省用 `pick_ms` |
-| `DROP` | `[ms]` | 吸盘关 + 两路电磁阀脉冲进气放料 |
-| `STOP` / `OFF` | — | 全通道立刻关闭（急停） |
-| `TEST` | `P1\|P2\|V1\|V2 [ms]` | 单独点动一路，装机时核对接线（上限 10 秒） |
-| `SET` | `pick_ms\|drop_ms\|watchdog N` | 参数设置（`watchdog` 非零值在固件侧同步钳位 ≥ 6000 ms） |
-| `MODE` | `servo\|digital` | 输出模式 |
-| `STATUS` | — | 回传一行状态 JSON |
-| `PING` | — | 心跳，回 `PONG` |
-| `HELP` | — | 打印命令列表 |
-
-**回包格式**（全部为单行有效 JSON）：
-
-```json
-{"ok":"PICK"}
-{"ok":"TEST","ch":"P2","ms":800}
-{"ev":"state","pump":1,"valve":0,"pick_ms":0,"drop_ms":800,"watchdog":15000,"mode":"servo","test":"-","up":54216}
-{"ev":"watchdog"}
-{"ev":"boot","fw":"sucker-2.0","board":"XIAO-ESP32C3","driver":"pca9685@0x7F","pump_pin":"CH0,CH1","valve_pin":"CH2,CH3"}
-{"err":"pca9685 not found at 0x7F"}
-READY / PONG
-```
-
-### 5.4 输出模式 servo / digital
-
-| 模式 | 实现 | 适用 |
-|---|---|---|
-| `servo`（默认） | PCA9685 50 Hz `writeMicroseconds(ch, 2400 / 544)` | 厂家模块（舵机式 PWM 输入） |
-| `digital` | PCA9685 硬件 FULL-ON `(4096, 0)` / FULL-OFF `(0, 4096)` | 继电器 / MOS 管等两线通断模块 |
-
-切换前会先把所有通道全关，避免状态冲突。
-
-### 5.5 安全机制
-
-1. **上电第一时间全通道清零**：`setup()` 在初始化串口前先执行 `g_ctrl.begin()`，把 PCA9685 全部 16 路置为硬件 FULL-OFF。
-2. **看门狗双重下限**：超过 `watchdogMs` 没收到任何命令且处于开启/测试态 → 自动 `stopAll()`；桥接层与固件层同时强制非零下限 6000 ms。
-3. **USB-CDC 防阻塞**：`Serial.setTxTimeoutMs(10)` 避免 USB 断开后串口写缓冲拖死主循环。
-4. **行缓冲溢出保护**：命令超过 63 字节直接丢弃并回错误，不会越界。
-
----
-
-## 6. 桥接服务设计
-
-文件：`host/bridge/bridge.py`。只用标准库 + pyserial，无 Web 框架。
-
-### 6.1 线程模型
-
-```
-主线程 ── ThreadingHTTPServer.serve_forever()
-   │
-   ├─ HTTP 请求线程（每请求一个，daemon）
-   │     ├─ 读 state：直接读 self.state（更新是原子的字典赋值）
-   │     ├─ 写命令：bridge.command() → _send() → 拿 self.lock
-   │     └─ SSE：每个连接一个线程，从自己的 Queue 取数据
-   │
-   └─ 串口线程（1 个，daemon）
-         ├─ 打开串口 / 握手 / 下发参数
-         ├─ readline() 收行 → _handle_line() → 更新 state → SSE 广播
-         └─ 每 1.5 秒发一次 PING
-```
-
-- **写串口用 `self.lock` 串行化**，避免多个 HTTP 线程的命令交错写坏报文。
-- **SSE 用 `queue.Queue` 广播**：每个订阅者一个队列，满了就丢弃（`put_nowait`），
-  绝不因为一个慢客户端阻塞串口线程。
-
-### 6.2 串口生命周期
-
-```
-                    ┌──────────────┐
-                    │  扫描串口     │  没找到 → 等 2 秒重试
-                    └──────┬───────┘
-                           │ 找到
-                    ┌──────▼───────┐
-                    │  打开串口     │  失败（被占用等）→ 等 2 秒重试
-                    └──────┬───────┘
-                           │
-                    ┌──────▼───────┐
-                    │  握手         │  发 PING，等 READY 或 PONG（4 秒）
-                    └──────┬───────┘
-                           │
-                    ┌──────▼───────┐
-                    │  下发参数     │  SET pick_ms / drop_ms / watchdog、MODE
-                    └──────┬───────┘
-                           │
-                    ┌──────▼───────┐
-                    │  主循环       │  读行 + 心跳；出错 → 关闭 → 等 2 秒重连
-                    └──────────────┘
-```
-
-串口自动探测优先级：`wchusbserial` / `usbmodem` > `usbserial` > 其他；
-屏蔽掉 `Bluetooth`、`debug-console`、`wlan-debug` 等系统虚拟串口。
-
-### 6.3 HTTP 接口
-
-服务默认只绑定 `127.0.0.1`；`--lan`（等价 `--host 0.0.0.0`）显式开放局域网后，
-启动横幅会打印**所有可达地址**（回环 + 每张物理网卡的 IPv4），并通过
-`/api/status` / SSE 的 `urls`（地址列表）与 `lan_open`（是否开放局域网）字段
-实时展示在网页顶部的「服务地址」条里。HTTP 接口无认证，开放前请确认网络环境可信。
-
-| 方法 | 路径 | 请求体 | 作用 |
-|---|---|---|---|
-| GET | `/` | — | 控制网页 |
-| GET | `/api/status` | — | 串口 + 设备实时状态（含 `stale` / `urls` / `lan_open`） |
-| GET | `/api/log` | — | 最近 60 条事件 |
-| GET | `/api/events` | — | SSE 实时事件流 |
-| POST | `/api/pick` | `{pick_ms}` | 吸取 |
-| POST | `/api/drop` | `{drop_ms}` | 放下 |
-| POST | `/api/stop` | — | 急停 |
-| POST | `/api/settings` | `{pick_ms,drop_ms,watchdog,mode}` | 参数下发 + 持久化 |
-
-`/api/status` 返回：
-
-```json
-{"port":"/dev/cu.wchusbserial1110","connected":true,"ready":true,
- "pump":0,"valve":0,"pick_ms":0,"drop_ms":800,"watchdog":15000,
- "mode":"servo","last_error":null,"last_seen":1789112500.7,
- "server_time":1789112502.0,"stale":false,
- "urls":["http://127.0.0.1:8787/","http://192.168.1.23:8787/"],"lan_open":true}
-```
-
-### 6.4 SSE 推送
-
-```
-GET /api/events  →  持续连接
-  data: {"type":"state","state":{...}}       连接建立时先推一次全量
-  data: {"type":"log","event":{...}}         有事件时推
-  : keepalive                                15 秒无数据时发注释行保活
-```
-
-选 SSE 而不是 WebSocket：数据是**单向**的（服务端 → 前端），
-SSE 用标准库就能实现，不需要引入 `websockets` 依赖。
-
-### 6.5 配置持久化与看门狗安全下限
-
-参数默认保存在用户配置目录 `~/.config/electronic-sucker/settings.json`（可通过 `--config` 覆盖），重启后仍然生效，并在每次串口握手成功后自动下发到固件。
-
-**关键约束**：看门狗超时必须显著大于心跳间隔，否则桥接服务正常工作时也会被误判为失联。
-因此设了 `MIN_WATCHDOG_MS = 6000`（心跳 1500 ms 的 4 倍）：
-
-```python
-def clamp_watchdog(value):
-    v = max(0, int(value))
-    if v == 0:
-        return 0            # 0 = 显式关闭
-    return max(MIN_WATCHDOG_MS, v)
-```
-
-用户设置小于下限的值时会被自动抬高，并在日志里给出警告。详见 §9.2。
-
----
-
-## 7. 前端设计
-
-文件：`host/web/index.html`。**单文件、零构建**，双击即可读，改完刷新即生效。
-
-### 7.1 结构
-
-```
-┌─ 品牌 + 三个状态灯（服务 / 串口 / 设备）─────────┐
-├─ 告警条（串口打开失败时出现，附排查命令）────────┤
-├─ ┌──────────┐ ┌──────────┐                    │
-│  │  吸 取    │ │  放 下    │  两个大按钮         │
-│  └──────────┘ └──────────┘                    │
-├─ ┌──────────── 急 停 ─────────────┐             │
-├─ ┌─吸盘（气泵）─┐ ┌─电磁阀─┐  实时状态灯         │
-├─ 参数设置：吸取保持 / 放气脉冲 / 看门狗 / 输出模式 │
-├─ 接线说明                                      │
-├─ 运行日志                                      │
-└─ 页脚：连接信息                                 │
-```
-
-视觉：暗色控制台风格，吸取用青绿、放下用琥珀、急停用红色。
-响应式（<620 px 单列，手机上可用）、支持 `prefers-reduced-motion` 降级。
-
-### 7.2 状态同步策略
-
-| 通道 | 用途 |
-|---|---|
-| 页面加载时 `GET /api/status` | 拿到全量状态，首屏立即正确 |
-| SSE `/api/events` | 后续所有状态与日志的实时推送 |
-| SSE 断开 → 每 1.5 秒轮询 `/api/status` | 降级兜底 |
-| `EventSource` 自身 | 自动重连 |
-
-按钮可用性由 `connected && ready && !busy` 决定，避免在设备没就绪时误点。
-
-表单同步时**跳过正在聚焦的输入框**（`document.activeElement !== node`），
-否则用户正在输入数字时会被服务端状态回写打断。
-
-### 7.3 交互
-
-| 操作 | 快捷键 |
-|---|---|
-| 吸取 | `空格` |
-| 放下 | `回车` |
-| 急停 | `Esc` |
-
-快捷键处理会跳过输入框内的按键，并对事件目标做类型保护（见 §9.3）。
-
-参数改动后 **450 ms 防抖**再下发，避免连续输入时刷爆串口。
-
----
-
-## 8. 关键设计决策记录
-
-| # | 决策 | 理由 | 被否决的方案 |
-|---|---|---|---|
-| 1 | 默认输出 50 Hz 舵机式 PWM | 厂家模块收的是舵机信号（544~2400 us），普通高低电平行为完全不同 | 直接高低电平 |
-| 2 | 保留 `MODE digital` 开关 | 兼容继电器 / MOS 两线通断模块，无需改线重烧 | 只实现一种 |
-| 3 | Grove PCA9685 集中映射通道（CH0~CH3） | 单一配置源在 `firmware/include/config.h`，可平滑扩展至 16 路 | MCU GPIO 散落硬编码 |
-| 4 | 吸取默认「保持到放下」 | 符合真实取放料流程；定时模式仍可在界面调 | 照搬厂家「吸 1 秒」 |
-| 5 | 放下用 800 ms 脉冲 | 放完料阀门就没用了，常开费电且发热；沿用厂家值 | 常开 |
-| 6 | 放下时先关泵再开阀 | 动作干净，避免边抽边放 | 同时动作 |
-| 7 | 吸取时先关阀再开泵 | 阀开着气路通大气，抽不出真空 | 不处理 |
-| 8 | 固件内置看门狗 | 上位机崩溃时气泵不能一直空转烧掉 | 依赖宿主程序收尾 |
-| 9 | 看门狗下限 6000 ms | 必须显著大于心跳 1500 ms，否则正常心跳也被误判 | 允许任意小值 |
-| 10 | Python 桥接而非 Web Serial | 安全兜底必须在网页之外；跨浏览器 | Web Serial API |
-| 11 | SSE 而非 WebSocket | 数据单向流动，标准库即可实现，零依赖 | WebSocket |
-| 12 | 参数持久化到 JSON | 重启后不用重设；握手后自动下发到固件 | 只存内存 |
-| 13 | 单文件前端、零构建 | 改完刷新即生效，无需 npm / 打包器 | React + Vite |
-| 14 | 默认只绑定 127.0.0.1 | 控制物理设备，仅显式 `--lan` / `--host 0.0.0.0` 才开放局域网，并给出无认证警告 | 默认 0.0.0.0 |
-| 15 | 使用 PlatformIO 管理多板型与单测 | 统一锁定工具链与依赖，支持 XIAO C3/S3/C6 切换及 `native` 无硬件单测 | 手工配置 IDE / `arduino-cli` |
-
----
-
-## 9. 缺陷记录
-
-以下记录开发过程中**实测发现并修复**的真实缺陷，以免复发。
-
-### 9.1 固件看门狗无符号下溢（严重）
-
-**症状**：点「吸取」后偶尔立刻自己松开；连续操作时随机复现，难以稳定重现。
-
-**根因**：`loop()` 在**开头**取了 `unsigned long now = millis()`，
-而串口命令是在那之后才由 `handleLine()` 处理的，`handleLine()` 把 `lastCmdAt`
-写成了**比 `now` 更晚**的时间。于是：
-
-```cpp
-now - lastCmdAt        // 负数，但在 unsigned long 下溢成约 43 亿
-  > watchdogMs         // 恒成立 → 看门狗立即触发
-```
-
-只要命令恰好落在**跨毫秒**的那一次循环迭代里就会触发，所以是随机复现的。
-
-**修复**（两道保险）：
-
-```cpp
-// ① 把 now 的取值移到串口处理之后，保证 lastCmdAt <= now
-while (Serial.available() > 0) { ... }
-unsigned long now = millis();
-
-// ② 看门狗改用有符号比较兜底，即使 lastCmdAt 意外晚于 now 也绝不误触发
-if (watchdogMs > 0 && (pumpOn || valveOn) &&
-    (long)(now - lastCmdAt) > (long)watchdogMs) { ... }
-```
-
-**回归测试**：`uv run tests/hil/serial_test.py --stress 40`
-连续 40 轮 PICK/DROP，精确统计 `{"ev":"watchdog"}` 出现次数，必须为 0。
-
-> 这类 bug 在手动使用时会表现为「偶尔失灵」，很容易被误判成接触不良或电源问题。
-
-### 9.2 看门狗超时与心跳间隔余量不足
-
-**症状**：桥接服务正常运行，看门狗仍然触发。
-
-**根因**：调试时把 `watchdog` 设为 4000 ms 并持久化到 `settings.json`，
-而心跳间隔是 3000 ms，只剩 1 秒余量，稍有调度抖动就被误判为失联。
-
-**修复**：心跳间隔降到 **1.5 s**；看门狗设 **6000 ms 安全下限**，
-小于该值会被自动抬高并写警告日志（见 §6.5）。
-
-### 9.3 前端 `e.target.matches is not a function`
-
-**症状**：`Uncaught TypeError`，快捷键处理中断。
-
-**根因**：`document.addEventListener('keydown', ...)` 里直接调用 `e.target.matches(...)`，
-当事件目标恰好是 `document` 本身时它没有 `matches` 方法。
-
-**修复**：
-
-```js
-const t = e.target;
-if (t && typeof t.matches === 'function' && t.matches('input, select, textarea')) return;
-```
-
-顺带修了 `/favicon.ico` 返回 404 的问题（改为 204，保持控制台干净）。
-
-### 9.4 教训：测试脚本自身的误报
-
-排查 §9.1 时，第一版压力测试用子串匹配统计看门狗：
-
-```python
-if 'watchdog' in line:      # ❌ 错
-```
-
-但每条状态报文里都有 `"watchdog":15000` 这个**字段名**，于是把正常的状态上报
-全部统计成了误触发，得出「30 轮误触发 92 次」的错误结论，一度误导了排查方向。
-
-正确写法是精确匹配事件类型：
-
-```python
-WATCHDOG_MARK = '"ev":"watchdog"'    # ✅ 对
-```
-
-**教训**：断言的关键字必须唯一标识被测事件，否则测试本身就会撒谎。
-
-### 9.5 `sucker web` 启动卡顿 5 秒（`HTTPServer.server_bind` 触发反向 DNS 超时）
-
-**症状**：运行 `sucker web`（默认 `--lan` 绑定 `0.0.0.0`）时，终端停滞约 **5.1 秒** 才打印横幅并开始监听 HTTP；改为 `--no-lan`（`127.0.0.1`）则瞬间启动。
-
-**根因**：Python 标准库 `http.server.HTTPServer.server_bind()` 在绑定端口后会调用 `self.server_name = socket.getfqdn(host)`。当 `host` 为 `0.0.0.0` 时，`socket.getfqdn()` 会取本机 hostname 再调用 `socket.gethostbyaddr()`，进而发起反向 DNS（PTR）查询；在无内网 PTR 记录的路由器 / `systemd-resolved` 环境下，该查询会阻塞直至触及 glibc 默认 **5000 ms** 超时（绑定局域网 / NetBird IP 同样会触发 PTR 延迟）。本服务并不依赖 `server_name` 的 FQDN。
-
-**修复**：在 `QuietHTTPServer` 中覆写 `server_bind()`，直接调用 `socketserver.TCPServer.server_bind(self)` 并以绑定地址填充 `server_name` / `server_port`，跳过 `socket.getfqdn()`；同时在 `serve()` 中先完成 HTTP 绑定与地址枚举再启动串口线程（端口冲突时快速失败、避免竞争串口），并将 `--open` 自动开浏览器延迟从 `0.8 s` 收紧到 `0.15 s`。
-
-**回归测试**：`tests/unit/test_bridge.py` 中 `test_quiet_http_server_bind_skips_blocking_dns_getfqdn` 断言绑定 `0.0.0.0` 时绝不触发 `socket.getfqdn`。
-
----
-
-## 10. 测试体系与验证结果
-
-四层测试（宿主机单测 + 固件 HIL + 失效注入 + 浏览器 E2E），从下到上覆盖整条链路。
-
-### 10.0 无硬件单元测试 — `firmware/test/` 与 `tests/unit/test_bridge.py`
-
-```bash
-uvx --from platformio pio test -d firmware -e native   # C++ 状态机、互锁顺序、看门狗下溢与回绕
-uv run -m unittest discover -s tests/unit -v           # Python 桥接看门狗钳位、持久化、HTTP/SSE 接口
-```
-
-### 10.1 固件层 — `tests/hil/serial_test.py`
-
-不经过网页，直接和固件对话。
-
-```bash
-uv run tests/hil/serial_test.py --seq        # 跑一遍完整动作序列
-uv run tests/hil/serial_test.py --stress 40  # 看门狗回归压测
-uv run tests/hil/serial_test.py STATUS PING  # 发指定命令
-```
-
-实测结果：
-
-```
-  -> PING     <- PONG
-  -> SET pick_ms 0     <- {"ok":"SET"}
-  -> PICK     <- {"ok":"PICK"}  <- {"ev":"state","pump":1,"valve":0,...}
-  -> DROP     <- {"ok":"DROP"}  <- {"ev":"state","pump":0,"valve":1,...}
-                        797 ms 后  <- {"ev":"state","pump":0,"valve":0,...}
-  -> STOP     <- {"ok":"STOP"}
-```
-
-放气脉冲实测 **797 ms**（设定 800 ms），符合预期。
-
-### 10.2 安全机制 — 真实失效注入
-
-不是模拟，而是真的把桥接服务 `kill -9` 硬杀（不执行任何清理逻辑），
-此时没有任何程序能发 `STOP`：
-
-```
-硬杀前 吸盘 = 1
->>> kill -9 <pid>
-7 秒后读取：{"ev":"state","pump":0,"valve":0,...,"up":178044}
-```
-
-**结果：气泵自动关闭**。且 `up` 计数连续，证明开发板全程未复位 ——
-安全兜底完全由固件自主完成，与上位机无关。
-
-### 10.3 浏览器层 — `tests/e2e/ui_test.py`
-
-用 **Chrome DevTools Protocol** 真实加载页面、真实点击按钮，再回读设备状态，
-覆盖「网页 → 桥接 → 串口 → 固件」整条链路，共 15 项断言：
-
-```
-== 1. 页面加载与界面状态 ==     6 项（连接状态、三个状态灯、三个按钮可用性）
-== 2. 点击「吸取」 ==           3 项（设备 pump=1、界面灯变绿、按钮激活态）
-== 3. 点击「放下」 ==           4 项（pump→0、valve→1、界面更新、脉冲后自动关）
-== 4. 快捷键与急停 ==           2 项（再次吸取、Esc 触发急停）
-== 5. 参数下发 ==               1 项（放气时长下发到设备）
-== 6. 运行日志 ==               1 项（页面显示操作日志）
-== 7. 前端异常 ==               1 项（无 JS 异常 / 控制台错误）
-```
-
-**结果：连跑 3 轮，全部通过。**
-
----
-
-## 11. 部署与使用
-
-Python 上位机、CLI 与测试依赖统一由根目录 `pyproject.toml` + `uv.lock` 管理（通过 `uv sync` / `uv run` 自动同步），跨平台统一通过 Typer CLI 入口 `sucker` 操作；如需在任意目录直接调用 `sucker`，可执行 `uv tool install -e .`。PlatformIO 会优先调用本机 `pio`，未安装时自动回退到 `uvx --from platformio pio`。
-
-### 11.1 单元测试与固件编译
-
-```bash
-uvx --from platformio pio test -d firmware -e native            # 无硬件宿主机核心逻辑单测
-uv run -m unittest discover -s tests/unit -v                   # Python 桥接与 CLI 单测
-uv run sucker build -e xiao_esp32c3                            # 仅编译 XIAO ESP32C3
-uv run sucker build -e xiao_esp32c3 -e xiao_esp32s3            # 一次编译多个板型
-```
-
-### 11.2 烧录与串口监视
-
-```bash
-uv run sucker flash -e xiao_esp32c3                            # 自动探测串口烧录
-uv run sucker flash -e xiao_esp32s3 -p /dev/ttyACM0            # 指定板型与串口
-uv run sucker monitor                                          # 打开 115200 串口监视器（Ctrl+C 退出）
-```
-
-### 11.3 启动 Web 控制服务与终端查看状态
-
-```bash
-uv run sucker web --open      # 前台启动（默认监听 0.0.0.0，横幅与网页列出本机、局域网与 NetBird 地址）并打开浏览器
-```
-
-默认访问 **http://127.0.0.1:8787** 或横幅列出的局域网 / NetBird 地址。`Ctrl+C` 停止（停止时会先发 `STOP` 关四路输出）。
-
-常用命令与参数：
-
-```bash
-uv run sucker ports                         # 列出候选串口
-uv run sucker web --port /dev/ttyACM0       # 手动指定串口
-uv run sucker web --http-port 8899          # 换端口
-uv run sucker web --no-lan                  # 仅监听 127.0.0.1，不对外开放
-uv run sucker web --host 100.155.52.30      # 仅绑定指定网卡 IP（例如只走 NetBird）
-uv run sucker status                        # 查看当前吸盘（气泵）/电磁阀/连接状态（优先走 Web API，否则直连串口）
-uv run sucker status --watch                # 终端持续刷新状态（Ctrl+C 退出）
-uv run sucker jog P1 1500                   # 单路点动核对接线（P1 / P2 / V1 / V2）
-uv run sucker pick / drop / stop            # 终端快捷吸取 / 放下 / 急停
-```
-
----
-
-## 12. 扩展指南、已知限制与后续计划
-
-### 12.1 已知限制
-
-- **状态上报为开环输出状态**：`pump: 1` 仅表示固件已向 PCA9685 输出开启信号，当前硬件未配备负压/气压传感器或电流采样，无法从物理层面确认吸盘是否已贴合或漏气。
-- **页面关闭但服务仍在运行时，吸盘保持当前状态**。这是有意设计，避免误关网页就掉件；
-  要立即松开请点「急停」或执行 `uv run sucker stop`。
-- **USB-CDC / 非 DTR 复位开发板打开串口时不会重启**，因此握手同时接受 `READY` 和 `PONG`。
-- **看门狗最短 6000 ms**，这是为了和 1500 ms 心跳留足余量（见 §9.2）。
-- 只支持单块开发板；没有做多设备管理。
-
-### 12.2 常见扩展方向
-
-| 想做什么 | 怎么做 |
-|---|---|
-| 调整吸取/放气时长 | 网页参数面板直接改，自动下发并保存；不用重烧固件 |
-| 改通道映射 / 增减路数 | 改 `firmware/include/config.h` 的 `CH_PUMP` / `CH_VALVE` 与路数常量，重新烧录 |
-| 动作方向相反 | 对调 `firmware/include/config.h` 里的 `SERVO_US_ON` / `SERVO_US_OFF`（或通过编译宏覆盖）重新烧录 |
-| 模块是两线通断型 | 网页「输出模式」切 `digital`，不用改线 |
-| 增加「吸住 N 秒后自动放」 | 前端调 `/api/pick {pick_ms:N}`，`pick_ms > 0` 即定时模式 |
-| 接入自己的业务系统 / 机械臂 | 直接调用 HTTP 接口；或写一个串口客户端发 `PICK` / `DROP` 文本命令 |
-| 远程控制 | `--lan` 暴露到局域网（横幅与网页显示全部可达地址），**但务必自行加认证**，否则任何人都能控制你的设备 |
-| 切换 XIAO ESP32 板型 | 编译烧录时用 `-e xiao_esp32c3` / `xiao_esp32s3` / `xiao_esp32c6` |
-
-### 12.3 后续计划（Roadmap）
-
-- **常驻服务薄封装（Route B，暂缓）**：当前 CLI 保持纯前台运行（`sucker web`），不做应用层进程管理。后续如需命令化常驻管理，可新增 `sucker web start / stop / restart / status / logs`，底层直接委托给操作系统服务管理器（Linux 下生成并调用 `systemctl --user` / `journalctl --user`，按需扩展 macOS `launchd`），禁止在 Python 中自研 fork/PID 守护进程，确保 `SIGTERM` 停服链路稳定触发 `STOP` 关泵。
-- **物理吸附闭环反馈（按需）**：若后续硬件加装负压/气压传感器或气泵电流采样，可在固件 `STATUS` 与前端状态面板扩展真实吸附判定字段，与当前开环输出状态 `pump` 区分展示。
-
-### 12.4 给二次开发者的提醒
-
-1. **改 `loop()` 时守住 §9.1 的教训**：`millis()` 的取值位置与时间比较的符号性。
-2. **看门狗与心跳是一对**：改任意一个都要重新核算余量，下限由 `clamp_watchdog()` 保护。
-3. **写测试断言时用唯一标识**：`"ev":"watchdog"` 而不是 `watchdog`（§9.4）。
-4. **任何改动后至少跑一遍**：`serial_test.py --stress 40` + `ui_test.py`。
-
----
-
-*文档随代码一同维护；改动行为时请同步更新本文档。*
+*文档随代码一同维护；改动行为时请同步更新本文档与 [docs/protocol.md](protocol.md)。*

@@ -73,10 +73,12 @@ QueueHandle_t         g_cmdQueue = nullptr;
 
 void executeRequest(const CmdRequest& req) {
   ReplyTarget target;
-  target.source  = req.source;
-  target.wsFd    = req.wsFd;
-  target.httpBuf = req.replyBuf;
-  target.httpCap = req.replyCap;
+  target.source = req.source;
+  target.wsFd   = req.wsFd;
+  if (req.httpCtx != nullptr) {
+    target.httpBuf = req.httpCtx->replyBuf;
+    target.httpCap = sizeof(req.httpCtx->replyBuf);
+  }
 
   // 在消费每条命令前刷新网络状态快照，保证 status 返回最新 IP/RSSI/WS 计数
   sucker::NetStatus net;
@@ -86,11 +88,12 @@ void executeRequest(const CmdRequest& req) {
   const uint32_t cmdNow = board_now_ms();
   if (req.isRest) {
     const int code = g_proto.handleRest(req.restCmd, req.payload, cmdNow, unicastReply, &target);
-    if (req.httpStatus != nullptr) {
-      *req.httpStatus = code;
-    }
-    if (req.replySem != nullptr) {
-      xSemaphoreGive(req.replySem);
+    if (req.httpCtx != nullptr) {
+      req.httpCtx->httpStatus = code;
+      if (req.httpCtx->sem != nullptr) {
+        xSemaphoreGive(req.httpCtx->sem);
+      }
+      http_reply_ctx_release(req.httpCtx);
     }
   } else {
     g_proto.handleLine(req.payload, cmdNow, unicastReply, &target);

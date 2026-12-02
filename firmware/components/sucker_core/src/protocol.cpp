@@ -1,12 +1,15 @@
 #include "sucker/protocol.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 namespace sucker {
 namespace {
+
+constexpr size_t STATE_JSON_BUF_LEN = 640;
 
 // ------------------------------ 字符串与 JSON 输出助手 ------------------------------
 
@@ -117,11 +120,16 @@ void formatTestName(char* out, size_t outSize, uint8_t kind, uint8_t idx) {
 
 bool parseStrictUint32(const char* s, uint32_t& out) {
   if (!s || *s == '\0') return false;
-  if (*s == '-' || *s == '+') return false;
-  char* end = nullptr;
-  const unsigned long val = strtoul(s, &end, 10);
-  if (end == s || *end != '\0') return false;
-  out = static_cast<uint32_t>(val);
+  uint32_t val = 0;
+  for (const char* p = s; *p != '\0'; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    const uint32_t digit = static_cast<uint32_t>(*p - '0');
+    if (val > (0xFFFFFFFFUL - digit) / 10UL) {
+      return false;
+    }
+    val = val * 10UL + digit;
+  }
+  out = val;
   return true;
 }
 
@@ -233,10 +241,11 @@ bool parseFlatJsonObject(const char* input, FlatJsonObj& out) {
       if (!parseJsonString(p, f.str, sizeof(f.str))) return false;
     } else if (*p == '-' || (*p >= '0' && *p <= '9')) {
       f.type = JsonValType::Int;
+      errno = 0;
       char* end = nullptr;
       const long long v = strtoll(p, &end, 10);
-      if (end == p || *end == '.' || *end == 'e' || *end == 'E') {
-        return false;  // 指令参数仅支持整数，不接受浮点
+      if (errno == ERANGE || end == p || *end == '.' || *end == 'e' || *end == 'E') {
+        return false;  // 指令参数仅支持整数，不接受浮点或溢出整数
       }
       f.intVal = static_cast<int64_t>(v);
       p = end;
@@ -508,7 +517,7 @@ void Protocol::emitState(uint32_t now, bool force) {
   if (!ctrl_.consumeStateDirty(force)) {
     return;
   }
-  char buf[512];
+  char buf[STATE_JSON_BUF_LEN];
   formatStateJson(buf, sizeof(buf), now);
   sendBroadcast(buf);
 }
@@ -588,7 +597,7 @@ int Protocol::handleJsonObject(const char* json,
 
   if (equalsIgnoreCase(cmd, "status")) {
     // 铁律：只读查询绝不刷新 lastCmdAt（绝不喂看门狗）
-    char stateBuf[512];
+    char stateBuf[STATE_JSON_BUF_LEN];
     formatStateJson(stateBuf, sizeof(stateBuf), now);
     sendReply(replyFn, replyCtx, stateBuf);
     return 200;
@@ -773,12 +782,18 @@ int Protocol::handleJsonObject(const char* json,
       if (!ssidField || ssidField->type != JsonValType::String || ssidField->str[0] == '\0') {
         return sendErr(400, "invalid_param", "ssid is required");
       }
+      if (strlen(ssidField->str) >= sizeof(wcmd.ssid)) {
+        return sendErr(400, "invalid_param", "ssid exceeds 32 bytes");
+      }
       copyStr(wcmd.ssid, sizeof(wcmd.ssid), ssidField->str);
 
       const JsonField* passField = obj.find("password");
       if (passField && passField->type != JsonValType::Null) {
         if (passField->type != JsonValType::String) {
           return sendErr(400, "invalid_param", "password must be string");
+        }
+        if (strlen(passField->str) >= sizeof(wcmd.password)) {
+          return sendErr(400, "invalid_param", "password exceeds 64 bytes");
         }
         copyStr(wcmd.password, sizeof(wcmd.password), passField->str);
         wcmd.hasPassword = true;
@@ -788,6 +803,9 @@ int Protocol::handleJsonObject(const char* json,
       if (hostField && hostField->type != JsonValType::Null) {
         if (hostField->type != JsonValType::String || hostField->str[0] == '\0') {
           return sendErr(400, "invalid_param", "hostname must be non-empty string");
+        }
+        if (strlen(hostField->str) >= sizeof(wcmd.hostname)) {
+          return sendErr(400, "invalid_param", "hostname exceeds 32 bytes");
         }
         copyStr(wcmd.hostname, sizeof(wcmd.hostname), hostField->str);
         wcmd.hasHostname = true;
@@ -838,7 +856,7 @@ void Protocol::handleTextLine(const char* line,
 
   if (equalsIgnoreCase(cmd, "STATUS")) {
     // 只读查询绝不喂看门狗
-    char stateBuf[512];
+    char stateBuf[STATE_JSON_BUF_LEN];
     formatStateJson(stateBuf, sizeof(stateBuf), now);
     sendReply(replyFn, replyCtx, stateBuf);
     return;
@@ -993,6 +1011,14 @@ void Protocol::handleTextLine(const char* line,
     if (equalsIgnoreCase(a1, "RESET") && !a2) {
       wcmd.action = WifiAction::Reset;
     } else {
+      if (strlen(a1) >= sizeof(wcmd.ssid)) {
+        emitErrorTo(replyFn, replyCtx, "invalid_param", "ssid exceeds 32 bytes");
+        return;
+      }
+      if (a2 && strlen(a2) >= sizeof(wcmd.password)) {
+        emitErrorTo(replyFn, replyCtx, "invalid_param", "password exceeds 64 bytes");
+        return;
+      }
       wcmd.action = WifiAction::Set;
       copyStr(wcmd.ssid, sizeof(wcmd.ssid), a1);
       if (a2) {

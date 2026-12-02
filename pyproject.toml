@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "electronic-sucker"
-version = "0.1.0"
-description = "Browser & serial controller for dual-channel electronic suction cups and solenoid valves (XIAO ESP32 + Grove PCA9685)"
+version = "3.0.0"
+description = "Protocol-first ESP-IDF firmware and CLI for multi-zone electronic suction cups and solenoid valves (XIAO ESP32 + Grove PCA9685)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
