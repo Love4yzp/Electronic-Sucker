@@ -32,6 +32,7 @@ import os
 import queue
 import signal
 import socket
+import socketserver
 import struct
 import sys
 import threading
@@ -67,7 +68,16 @@ class QuietHTTPServer(ThreadingHTTPServer):
     """浏览器关闭页面或 SSE 断开时，客户端会直接 reset 连接。
 
     socketserver 默认把这类异常打成整段堆栈，属于纯噪音，这里静音处理。
+    同时覆盖 server_bind() 跳过 HTTPServer 默认的 socket.getfqdn(host)：
+    绑定 0.0.0.0（--lan）或局域网/NetBird IP 时，getfqdn 会触发反向 DNS（PTR）查询，
+    在无 PTR 记录的网络环境下会阻塞 5 秒（glibc 默认 RES_TIMEOUT）。
     """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host or "0.0.0.0"
+        self.server_port = port
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -723,7 +733,6 @@ def serve(
         return 2
 
     bridge = SerialBridge(port, settings_file=config)
-    threading.Thread(target=bridge.run, name="serial", daemon=True).start()
 
     httpd = QuietHTTPServer((host, http_port), make_handler(bridge))
     httpd.daemon_threads = True
@@ -731,6 +740,8 @@ def serve(
     lan_open = host not in ("127.0.0.1", "localhost")
     bridge.lan_open = lan_open
     bridge.http_urls = service_urls(host, http_port)
+
+    threading.Thread(target=bridge.run, name="serial", daemon=True).start()
 
     print("=" * 62)
     print("  电子吸盘控制器")
@@ -745,7 +756,7 @@ def serve(
     print("=" * 62, flush=True)  # 重定向到文件/日志收集时也能立刻看到横幅
 
     if open_browser:
-        threading.Timer(0.8, lambda: webbrowser.open(bridge.http_urls[0])).start()
+        threading.Timer(0.15, lambda: webbrowser.open(bridge.http_urls[0])).start()
 
     def shutdown(signum, frame):
         print("\n正在停止，并发送 STOP 关闭全部四路输出 ...")

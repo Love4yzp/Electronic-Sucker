@@ -505,7 +505,7 @@ def clamp_watchdog(value):
 
 ## 9. 缺陷记录
 
-以下三个是开发过程中**实测发现并修复**的真实缺陷，都记录在此以免复发。
+以下记录开发过程中**实测发现并修复**的真实缺陷，以免复发。
 
 ### 9.1 固件看门狗无符号下溢（严重）
 
@@ -583,6 +583,16 @@ WATCHDOG_MARK = '"ev":"watchdog"'    # ✅ 对
 ```
 
 **教训**：断言的关键字必须唯一标识被测事件，否则测试本身就会撒谎。
+
+### 9.5 `sucker web` 启动卡顿 5 秒（`HTTPServer.server_bind` 触发反向 DNS 超时）
+
+**症状**：运行 `sucker web`（默认 `--lan` 绑定 `0.0.0.0`）时，终端停滞约 **5.1 秒** 才打印横幅并开始监听 HTTP；改为 `--no-lan`（`127.0.0.1`）则瞬间启动。
+
+**根因**：Python 标准库 `http.server.HTTPServer.server_bind()` 在绑定端口后会调用 `self.server_name = socket.getfqdn(host)`。当 `host` 为 `0.0.0.0` 时，`socket.getfqdn()` 会取本机 hostname 再调用 `socket.gethostbyaddr()`，进而发起反向 DNS（PTR）查询；在无内网 PTR 记录的路由器 / `systemd-resolved` 环境下，该查询会阻塞直至触及 glibc 默认 **5000 ms** 超时（绑定局域网 / NetBird IP 同样会触发 PTR 延迟）。本服务并不依赖 `server_name` 的 FQDN。
+
+**修复**：在 `QuietHTTPServer` 中覆写 `server_bind()`，直接调用 `socketserver.TCPServer.server_bind(self)` 并以绑定地址填充 `server_name` / `server_port`，跳过 `socket.getfqdn()`；同时在 `serve()` 中先完成 HTTP 绑定与地址枚举再启动串口线程（端口冲突时快速失败、避免竞争串口），并将 `--open` 自动开浏览器延迟从 `0.8 s` 收紧到 `0.15 s`。
+
+**回归测试**：`tests/unit/test_bridge.py` 中 `test_quiet_http_server_bind_skips_blocking_dns_getfqdn` 断言绑定 `0.0.0.0` 时绝不触发 `socket.getfqdn`。
 
 ---
 
