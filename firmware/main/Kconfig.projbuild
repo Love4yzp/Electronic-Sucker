@@ -1,0 +1,109 @@
+menu "Electronic-Sucker Configuration"
+
+config SUCKER_BOARD_NAME
+    string "Board identifier string"
+    default "XIAO-ESP32"
+
+menu "Hardware Pins & PCA9685"
+
+config SUCKER_I2C_SDA_GPIO
+    int "I2C SDA GPIO"
+    default 6
+
+config SUCKER_I2C_SCL_GPIO
+    int "I2C SCL GPIO"
+    default 7
+
+config SUCKER_PCA9685_ADDR
+    hex "PCA9685 7-bit I2C address"
+    default 0x7F
+
+config SUCKER_PCA9685_USE_EXTCLK
+    bool "Use external 25 MHz clock on PCA9685 EXTCLK pin (Grove board)"
+    default y
+
+config SUCKER_PCA9685_OSC_HZ
+    int "PCA9685 oscillator frequency (Hz)"
+    default 25000000 if SUCKER_PCA9685_USE_EXTCLK
+    default 27000000
+
+config SUCKER_BOOT_BTN_GPIO
+    int "BOOT button GPIO (active low, long press resets Wi-Fi)"
+    default 9
+
+config SUCKER_BOOT_HOLD_MS
+    int "BOOT button long press duration to reset Wi-Fi (ms)"
+    default 3000
+
+config SUCKER_STATUS_LED_GPIO
+    int "Onboard status LED GPIO (-1 if none, active low)"
+    default -1
+
+config SUCKER_HAS_C6_RF_SWITCH
+    bool "Board has XIAO ESP32C6 RF antenna switch (GPIO3/GPIO14)"
+    default n
+
+config SUCKER_C6_USE_EXTERNAL_ANTENNA
+    bool "Select external U.FL antenna on XIAO ESP32C6"
+    depends on SUCKER_HAS_C6_RF_SWITCH
+    default n
+
+endmenu
+
+menu "Onboard UART1 (D6/D7)"
+
+config SUCKER_UART_ENABLE
+    bool "Enable onboard UART1 protocol interface (D6 TX / D7 RX)"
+    default y
+
+config SUCKER_UART_TX_GPIO
+    int "UART1 TX GPIO"
+    depends on SUCKER_UART_ENABLE
+    default 21
+
+config SUCKER_UART_RX_GPIO
+    int "UART1 RX GPIO (internal pull-up enabled)"
+    depends on SUCKER_UART_ENABLE
+    default 20
+
+config SUCKER_UART_BAUD
+    int "UART1 baud rate"
+    depends on SUCKER_UART_ENABLE
+    default 115200
+
+endmenu
+
+menu "Wi-Fi & HTTP/WebSocket"
+
+config SUCKER_AP_SSID_PREFIX
+    string "AP provisioning SSID prefix (appends last 4 MAC hex digits)"
+    default "Sucker-"
+
+config SUCKER_AP_PASSWORD
+    string "AP provisioning password (empty for open AP, or >= 8 chars)"
+    default ""
+
+config SUCKER_DEFAULT_STA_SSID
+    string "Optional compile-time default STA SSID (set via sdkconfig.local.defaults)"
+    default ""
+
+config SUCKER_DEFAULT_STA_PASSWORD
+    string "Optional compile-time default STA password (set via sdkconfig.local.defaults)"
+    default ""
+
+config SUCKER_STA_CONNECT_TIMEOUT_MS
+    int "Initial STA connect timeout before falling back to AP+STA (ms)"
+    default 10000
+
+config SUCKER_STA_RETRY_INTERVAL_MS
+    int "Idle STA retry interval while in AP+STA fallback mode (ms)"
+    default 30000
+
+config SUCKER_WS_MAX_CLIENTS
+    int "Maximum concurrent WebSocket clients"
+    range 1 8
+    default 4
+
+endmenu
+
+endmenu

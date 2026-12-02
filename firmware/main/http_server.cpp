@@ -1,0 +1,534 @@
+#include "http_server.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "board.h"
+#include "esp_http_server.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "net_manager.h"
+#include "sdkconfig.h"
+
+namespace sucker_app {
+namespace {
+
+constexpr size_t MAX_WS_CLIENTS   = CONFIG_SUCKER_WS_MAX_CLIENTS;
+constexpr size_t MAX_HTTP_BODY    = sucker::SERIAL_LINE_BUF_LEN - 1;
+constexpr size_t HTTP_REPLY_CAP   = 640;
+
+httpd_handle_t    g_server        = nullptr;
+QueueHandle_t     g_cmdQueue      = nullptr;
+SemaphoreHandle_t g_wsLock        = nullptr;
+
+struct WsSlot {
+  int      fd      = -1;
+  uint32_t addedAt = 0;
+};
+WsSlot g_wsSlots[MAX_WS_CLIENTS];
+
+// 仅在 AP 配网模式下使用的极简 ~1 KB 配网表单（零 JS 框架、零控制面板）
+constexpr char kApSetupHtml[] =
+    "<!doctype html><html><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>Electronic-Sucker Wi-Fi Setup</title>"
+    "<style>body{font-family:sans-serif;max-width:360px;margin:32px auto;padding:0 16px;"
+    "background:#111;color:#eee}input,button{width:100%;padding:10px;margin:6px 0 14px;"
+    "box-sizing:border-box;border-radius:6px;border:1px solid #444;background:#222;color:#fff}"
+    "button{background:#0a84ff;border:none;font-weight:700;cursor:pointer}"
+    "p{color:#aaa;font-size:13px}</style></head><body>"
+    "<h2>Electronic-Sucker Wi-Fi</h2>"
+    "<p>Configure Wi-Fi STA credentials. Control API: <code>/api/v1/*</code> &amp; <code>/ws</code></p>"
+    "<form method=POST action=/setup>"
+    "<label>Wi-Fi SSID</label><input name=ssid required maxlength=32 placeholder='Router SSID'>"
+    "<label>Password</label><input name=password type=password maxlength=64 placeholder='Empty if open'>"
+    "<label>Hostname (optional, .local)</label><input name=hostname maxlength=32 placeholder='sucker-01'>"
+    "<button type=submit>Save &amp; Connect</button>"
+    "</form></body></html>";
+
+constexpr char kSetupSavedHtml[] =
+    "<!doctype html><html><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>Saved</title>"
+    "<style>body{font-family:sans-serif;max-width:360px;margin:32px auto;padding:0 16px;"
+    "background:#111;color:#eee}</style></head><body>"
+    "<h3>Wi-Fi Saved</h3>"
+    "<p>Device is connecting to your router. If unreachable within 10s, this AP will return.</p>"
+    "</body></html>";
+
+void addCorsHeaders(httpd_req_t* req) {
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+}
+
+void setHttpStatus(httpd_req_t* req, int code) {
+  switch (code) {
+    case 200: httpd_resp_set_status(req, "200 OK"); break;
+    case 204: httpd_resp_set_status(req, "204 No Content"); break;
+    case 400: httpd_resp_set_status(req, "400 Bad Request"); break;
+    case 404: httpd_resp_set_status(req, "404 Not Found"); break;
+    case 503: httpd_resp_set_status(req, "503 Service Unavailable"); break;
+    default:  httpd_resp_set_status(req, "500 Internal Server Error"); break;
+  }
+}
+
+// 同步 RPC：将 REST 命令投递到 cmdQueue 并阻塞等待 Control Task 返回真实结果
+int dispatchRestSync(const char* cmdName, const char* body, char* replyBuf, size_t replyCap) {
+  if (g_cmdQueue == nullptr) {
+    snprintf(replyBuf, replyCap, "{\"err\":\"not_ready\"}");
+    return 503;
+  }
+
+  StaticSemaphore_t semMem;
+  SemaphoreHandle_t sem = xSemaphoreCreateBinaryStatic(&semMem);
+  int httpStatus        = 500;
+  replyBuf[0]           = '\0';
+
+  CmdRequest req;
+  req.source     = CmdSource::Http;
+  req.isRest     = true;
+  req.replyBuf   = replyBuf;
+  req.replyCap   = replyCap;
+  req.httpStatus = &httpStatus;
+  req.replySem   = sem;
+  strncpy(req.restCmd, cmdName, sizeof(req.restCmd) - 1);
+  req.restCmd[sizeof(req.restCmd) - 1] = '\0';
+  if (body) {
+    strncpy(req.payload, body, sizeof(req.payload) - 1);
+    req.payload[sizeof(req.payload) - 1] = '\0';
+  }
+
+  if (xQueueSend(g_cmdQueue, &req, pdMS_TO_TICKS(100)) != pdTRUE) {
+    snprintf(replyBuf, replyCap, "{\"err\":\"queue_full\"}");
+    return 503;
+  }
+
+  if (xSemaphoreTake(sem, pdMS_TO_TICKS(500)) != pdTRUE) {
+    snprintf(replyBuf, replyCap, "{\"err\":\"timeout\"}");
+    return 503;
+  }
+  return httpStatus;
+}
+
+int readHttpBody(httpd_req_t* req, char* buf, size_t cap) {
+  if (req->content_len == 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  if (req->content_len >= cap) {
+    return -1;
+  }
+  size_t got = 0;
+  while (got < req->content_len) {
+    const int n = httpd_req_recv(req, buf + got, req->content_len - got);
+    if (n <= 0) {
+      if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+      return -2;
+    }
+    got += static_cast<size_t>(n);
+  }
+  buf[got] = '\0';
+  return static_cast<int>(got);
+}
+
+esp_err_t handleApiOptions(httpd_req_t* req) {
+  addCorsHeaders(req);
+  setHttpStatus(req, 204);
+  return httpd_resp_send(req, nullptr, 0);
+}
+
+esp_err_t handleApiGetStatus(httpd_req_t* req) {
+  addCorsHeaders(req);
+  httpd_resp_set_type(req, "application/json");
+  char reply[HTTP_REPLY_CAP];
+  const int code = dispatchRestSync("status", "{}", reply, sizeof(reply));
+  setHttpStatus(req, code);
+  return httpd_resp_sendstr(req, reply);
+}
+
+esp_err_t handleApiPost(httpd_req_t* req) {
+  addCorsHeaders(req);
+  httpd_resp_set_type(req, "application/json");
+
+  // 提取 /api/v1/<cmd>
+  constexpr char kPrefix[] = "/api/v1/";
+  const size_t prefixLen   = sizeof(kPrefix) - 1;
+  if (strncmp(req->uri, kPrefix, prefixLen) != 0) {
+    setHttpStatus(req, 404);
+    return httpd_resp_sendstr(req, "{\"err\":\"not_found\"}");
+  }
+  char cmdName[16] = "";
+  const char* p    = req->uri + prefixLen;
+  size_t i         = 0;
+  while (*p && *p != '?' && *p != '/' && i < sizeof(cmdName) - 1) {
+    cmdName[i++] = *p++;
+  }
+  cmdName[i] = '\0';
+
+  char body[sucker::SERIAL_LINE_BUF_LEN];
+  const int rc = readHttpBody(req, body, sizeof(body));
+  if (rc < 0) {
+    setHttpStatus(req, 400);
+    return httpd_resp_sendstr(req, "{\"err\":\"body_too_large\"}");
+  }
+
+  char reply[HTTP_REPLY_CAP];
+  const int code = dispatchRestSync(cmdName, body, reply, sizeof(reply));
+  setHttpStatus(req, code);
+  return httpd_resp_sendstr(req, reply);
+}
+
+// ------------------------------ 极简 AP 配网表单与 URL 解码 ------------------------------
+
+int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+void urlDecode(const char* src, size_t srcLen, char* dst, size_t dstCap) {
+  size_t out = 0;
+  for (size_t i = 0; i < srcLen && out + 1 < dstCap; ++i) {
+    if (src[i] == '+') {
+      dst[out++] = ' ';
+    } else if (src[i] == '%' && i + 2 < srcLen) {
+      const int hi = hexVal(src[i + 1]);
+      const int lo = hexVal(src[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        dst[out++] = static_cast<char>((hi << 4) | lo);
+        i += 2;
+      } else {
+        dst[out++] = src[i];
+      }
+    } else {
+      dst[out++] = src[i];
+    }
+  }
+  dst[out] = '\0';
+}
+
+bool extractFormField(const char* form, const char* key, char* out, size_t outCap) {
+  out[0]              = '\0';
+  const size_t keyLen = strlen(key);
+  const char* p       = form;
+  while (*p) {
+    const char* amp = strchr(p, '&');
+    const size_t segLen = amp ? static_cast<size_t>(amp - p) : strlen(p);
+    if (segLen > keyLen && strncmp(p, key, keyLen) == 0 && p[keyLen] == '=') {
+      urlDecode(p + keyLen + 1, segLen - keyLen - 1, out, outCap);
+      return true;
+    }
+    if (!amp) break;
+    p = amp + 1;
+  }
+  return false;
+}
+
+void jsonEscapeCopy(const char* src, char* dst, size_t cap) {
+  size_t out = 0;
+  for (const char* p = src; p && *p && out + 2 < cap; ++p) {
+    if (*p == '"' || *p == '\\') {
+      dst[out++] = '\\';
+    }
+    dst[out++] = *p;
+  }
+  dst[out] = '\0';
+}
+
+esp_err_t handleRootGet(httpd_req_t* req) {
+  if (net_manager_is_ap_active()) {
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_sendstr(req, kApSetupHtml);
+  }
+
+  addCorsHeaders(req);
+  httpd_resp_set_type(req, "application/json");
+  char devId[32];
+  board_get_device_id(devId, sizeof(devId));
+  char info[256];
+  snprintf(info, sizeof(info),
+           "{\"device_id\":\"%s\",\"fw\":\"%s\",\"board\":\"%s\","
+           "\"status\":\"/api/v1/status\",\"ws\":\"/ws\"}",
+           devId, sucker::FW_VERSION, CONFIG_SUCKER_BOARD_NAME);
+  return httpd_resp_sendstr(req, info);
+}
+
+esp_err_t handleSetupPost(httpd_req_t* req) {
+  char form[256];
+  const int rc = readHttpBody(req, form, sizeof(form));
+  if (rc <= 0) {
+    setHttpStatus(req, 400);
+    return httpd_resp_sendstr(req, "Invalid form");
+  }
+
+  char ssid[33]     = "";
+  char pass[65]     = "";
+  char hostname[33] = "";
+  extractFormField(form, "ssid", ssid, sizeof(ssid));
+  extractFormField(form, "password", pass, sizeof(pass));
+  extractFormField(form, "hostname", hostname, sizeof(hostname));
+  if (ssid[0] == '\0') {
+    setHttpStatus(req, 400);
+    return httpd_resp_sendstr(req, "SSID required");
+  }
+
+  char escSsid[70], escPass[134], escHost[70];
+  jsonEscapeCopy(ssid, escSsid, sizeof(escSsid));
+  jsonEscapeCopy(pass, escPass, sizeof(escPass));
+  jsonEscapeCopy(hostname, escHost, sizeof(escHost));
+
+  char body[384];
+  int written = 0;
+  if (escHost[0] != '\0') {
+    written = snprintf(body, sizeof(body),
+                       "{\"action\":\"set\",\"ssid\":\"%s\",\"password\":\"%s\",\"hostname\":\"%s\"}",
+                       escSsid, escPass, escHost);
+  } else {
+    written = snprintf(body, sizeof(body),
+                       "{\"action\":\"set\",\"ssid\":\"%s\",\"password\":\"%s\"}",
+                       escSsid, escPass);
+  }
+  if (written < 0 || static_cast<size_t>(written) >= sucker::SERIAL_LINE_BUF_LEN) {
+    setHttpStatus(req, 400);
+    return httpd_resp_sendstr(req, "Credentials too long");
+  }
+
+  char reply[HTTP_REPLY_CAP];
+  const int code = dispatchRestSync("wifi", body, reply, sizeof(reply));
+  if (code != 200) {
+    setHttpStatus(req, code);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, reply);
+  }
+
+  httpd_resp_set_type(req, "text/html; charset=utf-8");
+  return httpd_resp_sendstr(req, kSetupSavedHtml);
+}
+
+esp_err_t handleCaptiveRedirect(httpd_req_t* req) {
+  if (!net_manager_is_ap_active()) {
+    setHttpStatus(req, 404);
+    return httpd_resp_sendstr(req, "Not Found");
+  }
+  httpd_resp_set_status(req, "302 Found");
+  httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+  return httpd_resp_send(req, nullptr, 0);
+}
+
+// ------------------------------ WebSocket 管理 ------------------------------
+
+void wsTrackClient(int fd) {
+  if (g_wsLock == nullptr || fd < 0) return;
+  int evictFd = -1;
+
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
+    if (g_wsSlots[i].fd == fd) {
+      xSemaphoreGive(g_wsLock);
+      return;
+    }
+  }
+  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
+    if (g_wsSlots[i].fd < 0) {
+      g_wsSlots[i].fd      = fd;
+      g_wsSlots[i].addedAt = board_now_ms();
+      xSemaphoreGive(g_wsLock);
+      return;
+    }
+  }
+  // 达到并发上限：替换最旧连接，防僵尸连接耗尽槽位与堆内存
+  size_t oldest = 0;
+  for (size_t i = 1; i < MAX_WS_CLIENTS; ++i) {
+    if (static_cast<int32_t>(g_wsSlots[i].addedAt - g_wsSlots[oldest].addedAt) < 0) {
+      oldest = i;
+    }
+  }
+  evictFd                  = g_wsSlots[oldest].fd;
+  g_wsSlots[oldest].fd     = fd;
+  g_wsSlots[oldest].addedAt = board_now_ms();
+  xSemaphoreGive(g_wsLock);
+
+  if (evictFd >= 0 && g_server != nullptr) {
+    httpd_sess_trigger_close(g_server, evictFd);
+  }
+}
+
+void wsRemoveClient(int fd) {
+  if (g_wsLock == nullptr || fd < 0) return;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
+    if (g_wsSlots[i].fd == fd) {
+      g_wsSlots[i].fd = -1;
+    }
+  }
+  xSemaphoreGive(g_wsLock);
+}
+
+void onSessionClose(httpd_handle_t, int sockfd) {
+  wsRemoveClient(sockfd);
+}
+
+struct WsAsyncMsg {
+  int    fd;
+  size_t len;
+  char   data[640];
+};
+
+void wsAsyncSendWorker(void* arg) {
+  auto* msg = static_cast<WsAsyncMsg*>(arg);
+  if (g_server != nullptr && msg->fd >= 0) {
+    httpd_ws_frame_t frame = {};
+    frame.type             = HTTPD_WS_TYPE_TEXT;
+    frame.payload          = reinterpret_cast<uint8_t*>(msg->data);
+    frame.len              = msg->len;
+    if (httpd_ws_send_frame_async(g_server, msg->fd, &frame) != ESP_OK) {
+      wsRemoveClient(msg->fd);
+    }
+  }
+  free(msg);
+}
+
+esp_err_t handleWs(httpd_req_t* req) {
+  const int fd = httpd_req_to_sockfd(req);
+  if (req->method == HTTP_GET) {
+    wsTrackClient(fd);
+    // 刚连接后自动单播一帧全量状态（不喂看门狗）
+    char stateBuf[HTTP_REPLY_CAP];
+    if (dispatchRestSync("status", "{}", stateBuf, sizeof(stateBuf)) == 200) {
+      http_server_ws_send_one(fd, stateBuf);
+    }
+    return ESP_OK;
+  }
+
+  wsTrackClient(fd);
+
+  httpd_ws_frame_t pkt = {};
+  pkt.type             = HTTPD_WS_TYPE_TEXT;
+  esp_err_t err        = httpd_ws_recv_frame(req, &pkt, 0);
+  if (err != ESP_OK) {
+    wsRemoveClient(fd);
+    return err;
+  }
+
+  if (pkt.type == HTTPD_WS_TYPE_CLOSE) {
+    wsRemoveClient(fd);
+    return ESP_OK;
+  }
+  if (pkt.len == 0) {
+    return ESP_OK;
+  }
+  if (pkt.len >= sucker::SERIAL_LINE_BUF_LEN) {
+    http_server_ws_send_one(fd, "{\"err\":\"line_too_long\"}");
+    return ESP_OK;
+  }
+
+  char payload[sucker::SERIAL_LINE_BUF_LEN];
+  pkt.payload = reinterpret_cast<uint8_t*>(payload);
+  err         = httpd_ws_recv_frame(req, &pkt, pkt.len);
+  if (err != ESP_OK) {
+    wsRemoveClient(fd);
+    return err;
+  }
+  payload[pkt.len] = '\0';
+
+  if (pkt.type == HTTPD_WS_TYPE_TEXT && g_cmdQueue != nullptr) {
+    CmdRequest cmd;
+    cmd.source = CmdSource::WebSocket;
+    cmd.isRest = false;
+    cmd.wsFd   = fd;
+    strncpy(cmd.payload, payload, sizeof(cmd.payload) - 1);
+    cmd.payload[sizeof(cmd.payload) - 1] = '\0';
+    if (xQueueSend(g_cmdQueue, &cmd, pdMS_TO_TICKS(50)) != pdTRUE) {
+      http_server_ws_send_one(fd, "{\"err\":\"queue_full\"}");
+    }
+  }
+  return ESP_OK;
+}
+
+}  // namespace
+
+bool http_server_start(QueueHandle_t cmdQueue) {
+  g_cmdQueue = cmdQueue;
+  g_wsLock   = xSemaphoreCreateMutex();
+  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
+    g_wsSlots[i].fd = -1;
+  }
+
+  httpd_config_t cfg      = HTTPD_DEFAULT_CONFIG();
+  cfg.max_uri_handlers    = 14;
+  cfg.max_open_sockets    = 7;
+  cfg.lru_purge_enable    = true;
+  cfg.uri_match_fn        = httpd_uri_match_wildcard;
+  cfg.close_fn            = onSessionClose;
+  cfg.stack_size          = 6144;
+
+  if (httpd_start(&g_server, &cfg) != ESP_OK) {
+    return false;
+  }
+
+  const httpd_uri_t uris[] = {
+      {"/", HTTP_GET, handleRootGet, nullptr, false, false, nullptr},
+      {"/setup", HTTP_POST, handleSetupPost, nullptr, false, false, nullptr},
+      {"/ws", HTTP_GET, handleWs, nullptr, true, false, nullptr},
+      {"/api/v1/status", HTTP_GET, handleApiGetStatus, nullptr, false, false, nullptr},
+      {"/api/v1/*", HTTP_POST, handleApiPost, nullptr, false, false, nullptr},
+      {"/api/v1/*", HTTP_OPTIONS, handleApiOptions, nullptr, false, false, nullptr},
+      {"/generate_204", HTTP_GET, handleCaptiveRedirect, nullptr, false, false, nullptr},
+      {"/hotspot-detect.html", HTTP_GET, handleCaptiveRedirect, nullptr, false, false, nullptr},
+      {"/connecttest.txt", HTTP_GET, handleCaptiveRedirect, nullptr, false, false, nullptr},
+      {"/ncsi.txt", HTTP_GET, handleCaptiveRedirect, nullptr, false, false, nullptr},
+      {"/fwlink", HTTP_GET, handleCaptiveRedirect, nullptr, false, false, nullptr},
+  };
+  for (const auto& u : uris) {
+    httpd_register_uri_handler(g_server, &u);
+  }
+  return true;
+}
+
+void http_server_ws_send_one(int fd, const char* line) {
+  if (g_server == nullptr || fd < 0 || !line) return;
+  auto* msg = static_cast<WsAsyncMsg*>(malloc(sizeof(WsAsyncMsg)));
+  if (!msg) return;
+  msg->fd = fd;
+  strncpy(msg->data, line, sizeof(msg->data) - 1);
+  msg->data[sizeof(msg->data) - 1] = '\0';
+  msg->len                         = strlen(msg->data);
+  if (httpd_queue_work(g_server, wsAsyncSendWorker, msg) != ESP_OK) {
+    free(msg);
+  }
+}
+
+void http_server_ws_broadcast(const char* line) {
+  if (g_server == nullptr || g_wsLock == nullptr || !line) return;
+  int fds[MAX_WS_CLIENTS];
+  size_t count = 0;
+
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
+    if (g_wsSlots[i].fd >= 0) {
+      fds[count++] = g_wsSlots[i].fd;
+    }
+  }
+  xSemaphoreGive(g_wsLock);
+
+  for (size_t i = 0; i < count; ++i) {
+    http_server_ws_send_one(fds[i], line);
+  }
+}
+
+uint8_t http_server_ws_client_count() {
+  if (g_wsLock == nullptr) return 0;
+  uint8_t count = 0;
+  xSemaphoreTake(g_wsLock, portMAX_DELAY);
+  for (size_t i = 0; i < MAX_WS_CLIENTS; ++i) {
+    if (g_wsSlots[i].fd >= 0) ++count;
+  }
+  xSemaphoreGive(g_wsLock);
+  return count;
+}
+
+}  // namespace sucker_app

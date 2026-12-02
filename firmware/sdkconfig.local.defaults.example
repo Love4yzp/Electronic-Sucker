@@ -1,0 +1,7 @@
+# 复制本文件为 firmware/sdkconfig.local.defaults（已被 .gitignore 忽略，绝不入库）
+# 用于本地编译时注入默认 STA Wi-Fi 凭证或 AP 密码。
+# 留空时固件首次上电将直接启动 AP 配网热点（Sucker-XXXX / 192.168.4.1）。
+#
+# CONFIG_SUCKER_DEFAULT_STA_SSID="YOUR_WIFI_SSID"
+# CONFIG_SUCKER_DEFAULT_STA_PASSWORD="YOUR_WIFI_PASSWORD"
+# CONFIG_SUCKER_AP_PASSWORD=""
