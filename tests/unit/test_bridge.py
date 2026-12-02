@@ -179,6 +179,20 @@ class TestLanIPsAndServiceUrls(unittest.TestCase):
         self.assertEqual(snap["urls"], ["http://127.0.0.1:8787/", "http://192.168.1.23:8787/"])
         self.assertTrue(snap["lan_open"])
 
+    def test_quiet_http_server_bind_skips_blocking_dns_getfqdn(self):
+        """绑定 0.0.0.0 / 局域网地址时不得调用 socket.getfqdn，避免无 PTR 记录时阻塞 5 秒。"""
+        b = bridge_mod.SerialBridge(None, settings_file=self._settings_path())
+        with unittest.mock.patch(
+            "socket.getfqdn",
+            side_effect=AssertionError("server_bind must not trigger DNS via socket.getfqdn"),
+        ):
+            server = bridge_mod.QuietHTTPServer(("0.0.0.0", 0), bridge_mod.make_handler(b))
+            try:
+                self.assertEqual(server.server_name, "0.0.0.0")
+                self.assertGreater(server.server_port, 0)
+            finally:
+                server.server_close()
+
     def _settings_path(self) -> str:
         if not hasattr(self, "_tmp"):
             self._tmp = tempfile.TemporaryDirectory()
