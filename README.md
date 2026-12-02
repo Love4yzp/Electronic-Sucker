@@ -49,13 +49,26 @@ CH0+CH1 (P1+P2) = Vacuum Pumps ×2      CH2+CH3 (P3+P4) = Solenoid Valves ×2
 
 | Software Channel (PCB Silkscreen) | Connected To | Signal |
 |---|---|---|
-| **CH0 (`P1`)** | Vacuum Pump / Suction Cup #1 signal | `2400 us` (180°) = ON, `544 us` (0°) = OFF |
-| **CH1 (`P2`)** | Vacuum Pump / Suction Cup #2 signal | Synchronized with CH0 (`P1`) |
-| **CH2 (`P3`)** | Solenoid Valve #1 signal | `2400 us` (180°) = Release air, `544 us` (0°) = OFF |
-| **CH3 (`P4`)** | Solenoid Valve #2 signal | Synchronized with CH2 (`P3`) |
+| **CH0 (`P1`)** | Suction Cup #1 — **Vacuum Pump** (suction) | `2400 us` (180°) = ON, `544 us` (0°) = OFF |
+| **CH1 (`P2`)** | Suction Cup #2 — **Vacuum Pump** (suction) | Synchronized with CH0 (`P1`) |
+| **CH2 (`P3`)** | Suction Cup #1 — **Solenoid Valve** (release) | `2400 us` (180°) = Release air, `544 us` (0°) = OFF |
+| **CH3 (`P4`)** | Suction Cup #2 — **Solenoid Valve** (release) | Synchronized with CH2 (`P3`) |
 | **GND** | External power supply negative | **Common ground required** |
 
+> **Important Wiring Pitfall (Grouped by Function, Not by Cup!)**:
+> Channels are grouped as **both Pumps on `P1 + P2`** and **both Release Valves on `P3 + P4`** — **not** "Cup #1 on `P1 + P2`, Cup #2 on `P3 + P4`". If you plug Cup #1's release valve into `P2`, `PICK` will turn on the pump and release valve simultaneously (pump whirs loudly, zero suction at the cup).
+>
+> **3-Pin Header Orientation on Grove PCA9685**: Outer pin (`P1–P16`) = **PWM Signal** (yellow/white/orange), middle pin (`5V`) = external 5 V rail from the blue `Power In` terminal, inner pin (`GND`) = ground (black/brown). If your pump/valve driver board already has its own dedicated power input, connect only **Signal + GND** (do not tie two separate 5 V rails together).
+
 > **Power Warning**: Vacuum pumps and solenoid valves typically draw 300 mA – 1 A or more. **Never power them from the XIAO ESP32 or a USB port.** Always use an independent external power supply with a shared GND.
+
+**Verify Each Channel After Wiring** (listen to each actuator individually):
+```bash
+python3 tests/hil/serial_test.py "TEST P1 1500"   # Cup #1 pump only (PCB P1)
+python3 tests/hil/serial_test.py "TEST P2 1500"   # Cup #2 pump only (PCB P2)
+python3 tests/hil/serial_test.py "TEST V1 1500"   # Cup #1 release valve click only (PCB P3)
+python3 tests/hil/serial_test.py "TEST V2 1500"   # Cup #2 release valve click only (PCB P4)
+```
 
 ### Control Signal Principle
 

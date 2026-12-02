@@ -307,9 +307,9 @@
     <div class="body">
       <div class="wiring">
         <div class="wire"><b>I2C (Grove)</b><span class="arrow">→</span>XIAO ESP32 SDA/SCL 接 Grove 16-Channel PWM Driver (PCA9685, 默认 0x7F, 25 MHz 外部晶振)</div>
-        <div class="wire"><b>CH0 + CH1（丝印 P1 + P2）</b><span class="arrow">→</span>吸盘 / 气泵 两路模块信号线</div>
-        <div class="wire"><b>CH2 + CH3（丝印 P3 + P4）</b><span class="arrow">→</span>电磁阀 两路模块信号线</div>
-        <div class="wire"><b>GND</b><span class="arrow">→</span>与外部电源共地（气泵/电磁阀由外部电源独立供电，严禁从 XIAO 取电）</div>
+        <div class="wire"><b>CH0 + CH1（丝印 P1 + P2）</b><span class="arrow">→</span>吸盘 1 / 吸盘 2 的「吸（气泵）」信号线（按功能分组，勿把电磁阀插到 P2）</div>
+        <div class="wire"><b>CH2 + CH3（丝印 P3 + P4）</b><span class="arrow">→</span>吸盘 1 / 吸盘 2 的「放（电磁阀）」信号线</div>
+        <div class="wire"><b>3 针方向与共地</b><span class="arrow">→</span>靠板边 P1~P4 = 信号线、中间 5V、靠内 GND（执行器自带供电时只接信号 + GND 共地，严禁从 XIAO 取电）</div>
       </div>
     </div>
   </section>
