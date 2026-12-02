@@ -70,6 +70,27 @@
   .banner.show{display:flex}
   .banner code{font-family:var(--mono);color:#ffd9a0;font-size:12.5px}
 
+  /* ---------- 服务地址 ---------- */
+  .netline{
+    display:none;align-items:center;gap:8px 14px;flex-wrap:wrap;
+    padding:10px 14px;margin-bottom:16px;border-radius:12px;
+    background:var(--panel);border:1px solid var(--line-soft);
+    font-family:var(--mono);font-size:12px;color:var(--dim);
+  }
+  .netline.show{display:flex}
+  .netline .lbl{color:var(--muted);letter-spacing:.5px}
+  .netline a{
+    color:var(--pick);text-decoration:none;
+    border-bottom:1px dashed rgba(37,224,168,.45);word-break:break-all;
+  }
+  .netline a:hover{border-bottom-style:solid}
+  .netline .sep{color:var(--line)}
+  .netline code{
+    font-family:var(--mono);color:#ffd9a0;font-size:11.5px;
+    background:#0c131c;border:1px solid var(--line-soft);padding:2px 7px;border-radius:6px;
+  }
+  .netline .warn{color:#ffc978}
+
   /* ---------- 主按钮 ---------- */
   .actions{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
   .act{
@@ -227,6 +248,8 @@
     <div id="bannerText"></div>
   </div>
 
+  <div class="netline" id="netline"></div>
+
   <div class="actions">
     <button class="act" id="btnPick" disabled>
       <span class="glow"></span>
@@ -334,7 +357,7 @@
     inPickMs:$('inPickMs'), inDropMs:$('inDropMs'), inWatchdog:$('inWatchdog'), inMode:$('inMode'),
     pickDesc:$('pickDesc'), dropDesc:$('dropDesc'),
     log:$('log'), logTag:$('logTag'), foot:$('foot'), portLabel:$('portLabel'),
-    setTag:$('setTag'), brandDot:$('brandDot'),
+    setTag:$('setTag'), brandDot:$('brandDot'), netline:$('netline'),
   };
 
   let state = {};
@@ -364,6 +387,49 @@
   }
 
   // ---------------- 界面刷新 ----------------
+  function renderNet() {
+    const urls = state.urls || [];
+    if (!urls.length) { el.netline.classList.remove('show'); el.netline.innerHTML = ''; return; }
+    el.netline.classList.add('show');
+    el.netline.innerHTML = '';
+
+    const isLocal = (u) => /\/\/(127\.|localhost)/.test(u);
+    const addLink = (u) => {
+      const a = document.createElement('a');
+      a.href = u; a.textContent = u; a.target = '_blank'; a.rel = 'noopener';
+      el.netline.appendChild(a);
+    };
+    const addLabel = (text) => {
+      const s = document.createElement('span');
+      s.className = 'lbl'; s.textContent = text;
+      el.netline.appendChild(s);
+    };
+
+    addLabel('网页地址');
+    addLink(urls.find(isLocal) || urls[0]);
+
+    const lanUrls = urls.filter((u) => !isLocal(u));
+    if (lanUrls.length) {
+      const sep = document.createElement('span');
+      sep.className = 'sep'; sep.textContent = '│';
+      el.netline.appendChild(sep);
+      addLabel('局域网');
+      lanUrls.forEach(addLink);
+    } else if (state.lan_open) {
+      const w = document.createElement('span');
+      w.className = 'warn'; w.textContent = '已开放局域网，但未探测到本机局域网 IP';
+      el.netline.appendChild(w);
+    } else {
+      const hint = document.createElement('span');
+      hint.append('局域网访问请用 ');
+      const c = document.createElement('code');
+      c.textContent = 'uv run host/bridge/bridge.py --lan';
+      hint.appendChild(c);
+      hint.append(' 启动');
+      el.netline.appendChild(hint);
+    }
+  }
+
   function render() {
     const connected = !!state.connected;
     const ready = !!state.ready;
@@ -416,6 +482,8 @@
       c.textContent = 'uv run host/bridge/bridge.py --list';
       el.bannerText.appendChild(c);
     }
+
+    renderNet();
   }
 
   function applyState(s) {

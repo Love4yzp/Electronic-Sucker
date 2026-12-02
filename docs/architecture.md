@@ -372,12 +372,15 @@ READY / PONG
 
 ### 6.3 HTTP 接口
 
-服务只绑定 `127.0.0.1`，局域网内其他设备无法访问。
+服务默认只绑定 `127.0.0.1`；`--lan`（等价 `--host 0.0.0.0`）显式开放局域网后，
+启动横幅会打印**所有可达地址**（回环 + 每张物理网卡的 IPv4），并通过
+`/api/status` / SSE 的 `urls`（地址列表）与 `lan_open`（是否开放局域网）字段
+实时展示在网页顶部的「服务地址」条里。HTTP 接口无认证，开放前请确认网络环境可信。
 
 | 方法 | 路径 | 请求体 | 作用 |
 |---|---|---|---|
 | GET | `/` | — | 控制网页 |
-| GET | `/api/status` | — | 串口 + 设备实时状态（含 `stale` 标记） |
+| GET | `/api/status` | — | 串口 + 设备实时状态（含 `stale` / `urls` / `lan_open`） |
 | GET | `/api/log` | — | 最近 60 条事件 |
 | GET | `/api/events` | — | SSE 实时事件流 |
 | POST | `/api/pick` | `{pick_ms}` | 吸取 |
@@ -391,7 +394,8 @@ READY / PONG
 {"port":"/dev/cu.wchusbserial1110","connected":true,"ready":true,
  "pump":0,"valve":0,"pick_ms":0,"drop_ms":800,"watchdog":15000,
  "mode":"servo","last_error":null,"last_seen":1789112500.7,
- "server_time":1789112502.0,"stale":false}
+ "server_time":1789112502.0,"stale":false,
+ "urls":["http://127.0.0.1:8787/","http://192.168.1.23:8787/"],"lan_open":true}
 ```
 
 ### 6.4 SSE 推送
@@ -493,7 +497,7 @@ def clamp_watchdog(value):
 | 11 | SSE 而非 WebSocket | 数据单向流动，标准库即可实现，零依赖 | WebSocket |
 | 12 | 参数持久化到 JSON | 重启后不用重设；握手后自动下发到固件 | 只存内存 |
 | 13 | 单文件前端、零构建 | 改完刷新即生效，无需 npm / 打包器 | React + Vite |
-| 14 | 只绑定 127.0.0.1 | 控制物理设备，绝不暴露到局域网 | 0.0.0.0 |
+| 14 | 默认只绑定 127.0.0.1 | 控制物理设备，仅显式 `--lan` / `--host 0.0.0.0` 才开放局域网，并给出无认证警告 | 默认 0.0.0.0 |
 | 15 | 使用 PlatformIO 管理多板型与单测 | 统一锁定工具链与依赖，支持 XIAO C3/S3/C6 切换及 `native` 无硬件单测 | 手工配置 IDE / `arduino-cli` |
 
 ---
@@ -681,7 +685,8 @@ uvx --from platformio pio test -d firmware -e native   # 无硬件宿主机核�
 ./scripts/run.sh --list                # 列出可用串口
 ./scripts/run.sh --port /dev/ttyACM0   # 手动指定串口
 ./scripts/run.sh --http-port 8899      # 换端口
-./scripts/run.sh --host 0.0.0.0        # 需要局域网访问时（默认仅本机）
+./scripts/run.sh --lan                 # 开放局域网访问（默认仅本机；启动横幅与网页会列出全部可达地址）
+./scripts/run.sh --host 0.0.0.0        # 同上，指定绑定地址的写法
 ```
 
 ---
@@ -706,7 +711,7 @@ uvx --from platformio pio test -d firmware -e native   # 无硬件宿主机核�
 | 模块是两线通断型 | 网页「输出模式」切 `digital`，不用改线 |
 | 增加「吸住 N 秒后自动放」 | 前端调 `/api/pick {pick_ms:N}`，`pick_ms > 0` 即定时模式 |
 | 接入自己的业务系统 / 机械臂 | 直接调用 HTTP 接口；或写一个串口客户端发 `PICK` / `DROP` 文本命令 |
-| 远程控制 | `--host 0.0.0.0` 暴露到局域网，**但务必自行加认证**，否则任何人都能控制你的设备 |
+| 远程控制 | `--lan` 暴露到局域网（横幅与网页显示全部可达地址），**但务必自行加认证**，否则任何人都能控制你的设备 |
 | 切换 XIAO ESP32 板型 | 编译烧录时用 `-e xiao_esp32c3` / `xiao_esp32s3` / `xiao_esp32c6` |
 
 ### 12.3 给二次开发者的提醒
