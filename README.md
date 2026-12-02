@@ -1,195 +1,253 @@
-# 电子吸盘浏览器控制器
+<div align="center">
 
-用网页上的「吸取 / 放下」两个按钮，通过 Arduino Uno 控制电子吸盘和电磁阀。
+# Electronic Sucker
 
-> 📘 完整的运行逻辑、分层设计、协议说明、设计决策与缺陷记录见 **[Project.md](Project.md)**。
-> 本文档只讲怎么装、怎么用。
+**Open-source browser & serial controller for dual-channel electronic suction cups and solenoid valves, built on Seeed Studio XIAO ESP32 + Grove PCA9685**
 
-```
-浏览器网页 (http://127.0.0.1:8787)
-      │  HTTP + SSE 实时推送
+[English](README.md) · [简体中文](README_zh.md)
+
+</div>
+
+---
+
+Control electronic suction cups (vacuum pumps) and release solenoid valves from a zero-build web UI or a simple 115200-baud text serial protocol — designed as a standalone desktop tool and a ready-to-integrate suction end-effector controller for open-source robotic arms such as **[reBot Arm (reBot-DevArm)](https://github.com/Seeed-Projects/reBot-DevArm)**.
+
+> 📘 Full architecture, timing sequences, protocol specs, design decisions, and post-mortems are documented in **[docs/architecture.md](docs/architecture.md)** (Chinese).
+
+```text
+Browser UI (http://127.0.0.1:8787)      host/web/index.html
+      │  HTTP + SSE real-time stream
       ▼
-Python 桥接服务 (bridge/bridge.py)      仅需标准库 + pyserial
-      │  串口 115200，文本行协议
+Python Serial Bridge                    host/bridge/bridge.py (stdlib + pyserial)
+      │  USB-CDC Serial @ 115200, newline text protocol
       ▼
-Arduino Uno 固件 (firmware/sucker/sucker.ino)
-      │  舵机式 PWM 信号
+XIAO ESP32 Firmware (PlatformIO)        firmware/
+      │  I2C (default 0x7F, 25 MHz EXTCLK) → Grove 16-Channel PWM Driver (PCA9685)
+      │  50 Hz Servo PWM (544 us = OFF, 2400 us = ON)
       ▼
-A0 + A3 = 吸盘（气泵）×2      A2 + A5 = 电磁阀 ×2
+CH0+CH1 (P1+P2) = Vacuum Pumps ×2      CH2+CH3 (P3+P4) = Solenoid Valves ×2
 ```
 
 ---
 
-## 一、接线
+## Hardware BOM
 
-| Arduino | 接到 | 说明 |
+| Component | Model / Reference | Notes |
 |---|---|---|
-| **A0**（数字 14） | 吸盘 / 气泵 第 1 路模块信号线 | `180` = 吸，`0` = 停 |
-| **A3**（数字 17） | 吸盘 / 气泵 第 2 路模块信号线 | 与 A0 完全同步 |
-| **A2**（数字 16） | 电磁阀 第 1 路模块信号线 | `180` = 进气放料，`0` = 关 |
-| **A5**（数字 19） | 电磁阀 第 2 路模块信号线 | 与 A2 完全同步 |
-| **GND** | 外部电源负极 | **必须共地** |
-
-> **供电警告**：气泵和电磁阀的工作电流通常在 300 mA ~ 1 A，**绝对不要从 Arduino 的 5V 引脚取电**，
-> 否则会烧稳压器或导致开发板不断重启。请用独立电源供电，只把信号线和 GND 接到 Arduino。
->
-> 为什么用模拟口而不是数字口？Uno 上 A0~A5 同时就是数字引脚 14~19，可以正常输出舵机信号。
-> 厂家参考代码用的是引脚 8（电磁阀）和 9（气泵），本固件按你的实际接线改成了 A0/A2，并做了对调。
-> 第二套设备后来加装在 **A3（气泵）** 和 **A5（电磁阀）** 上，与第一套完全同步动作。
-
-### 控制原理
-
-厂家模块接收的是**舵机式 PWM 信号**，不是简单的高低电平，所以固件用 `Servo` 库输出：
-`write(180)` 打开，`write(0)` 关闭。这与厂家参考代码完全一致。
-
-如果实测发现模块其实是被当作「两线通断」控制的（比如继电器/MOS 模块），
-在网页「参数设置 → 输出模式」里切成 **digital** 即可，不需要改线或重新烧录。
+| **MCU Controller** | [Seeed Studio XIAO ESP32 Series](https://wiki.seeedstudio.com/SeeedStudio_XIAO_Series_Introduction/) | Pre-configured PlatformIO envs for **XIAO ESP32C3** (default), **XIAO ESP32S3**, and **XIAO ESP32C6** |
+| **PWM Driver** | [Grove - 16-Channel PWM Driver (PCA9685)](https://www.seeedstudio.com/Grove-16-Channel-PWM-Driver-PCA9685.html) ([Wiki](https://wiki.seeedstudio.com/Grove-16-Channel_PWM_Driver-PCA9685/)) | Grove I2C, factory default address `0x7F` + onboard 25.000 MHz `EXTCLK` crystal; driven via `Adafruit PWM Servo Driver Library` for I2C fault detection and full register control |
+| **Robotic Arm (Optional)** | [reBot Arm (reBot-DevArm)](https://github.com/Seeed-Projects/reBot-DevArm) | Compatible open-source robotic arm ecosystem for suction end-effector integration |
+| **Actuators** | Dual Vacuum Pump / Suction Cup modules + Dual Solenoid Valve modules | Controlled via 50 Hz servo PWM (`servo` mode) or full-on/off (`digital` mode) |
+| **External Power Supply** | Dedicated DC supply matching your pump/valve rating (typically 300 mA – 1 A+) | **Must share GND** with XIAO / PCA9685; never power actuators from USB or XIAO pins |
 
 ---
 
-## 二、首次安装
+## Wiring
 
-```bash
-./scripts/setup.sh      # 下载 AVR 工具链 + Servo 库（约 250MB，只需跑一次）
-```
+1. **XIAO ESP32 ↔ Grove 16-Channel PWM Driver (PCA9685)**: Connect directly via Grove I2C (`SDA` / `SCL` / `3V3` / `GND`; on XIAO ESP32C3/S3 this maps to `D4/D5`). Factory default I2C address is **`0x7F`** (all 6 rear address pads pulled HIGH, range `0x40–0x7F`, avoiding `0x70` All-Call), with an onboard **25.000 MHz** crystal on `EXTCLK`. For generic `0x40` PCA9685 boards without an external crystal, edit [firmware/include/config.h](firmware/include/config.h) or pass `-DPCA9685_I2C_ADDR=0x40 -DPCA9685_USE_EXTCLK=0`.
+2. **PCA9685 Channel Mapping** (single source of truth: [firmware/include/config.h](firmware/include/config.h); Grove PCB silkscreen is 1-based **`P1–P16`**, software channels are 0-based **`CH0–CH15`**):
 
-工具链会装在项目内的 `.arduino15/`，**不会污染** `~/Library/Arduino15`，也不会影响你已装的 Arduino IDE。
-
-## 三、烧录固件
-
-```bash
-./scripts/flash.sh                          # 默认上传到 /dev/cu.wchusbserial1110
-./scripts/flash.sh /dev/cu.usbmodem14201    # 或指定串口
-```
-
-## 四、启动服务
-
-```bash
-./scripts/run.sh --open      # 启动并自动打开浏览器
-```
-
-然后访问 **http://127.0.0.1:8787** 。`Ctrl+C` 停止（停止时会自动关闭全部四路输出）。
-
-常用参数：
-
-```bash
-./scripts/run.sh --list                     # 列出可用串口
-./scripts/run.sh --port /dev/cu.xxx         # 手动指定串口
-./scripts/run.sh --http-port 8899           # 换端口
-```
-
----
-
-## 五、网页怎么用
-
-| 操作 | 说明 | 快捷键 |
+| Software Channel (PCB Silkscreen) | Connected To | Signal |
 |---|---|---|
-| **吸取** | 打开吸盘（气泵）吸住物体 | `空格` |
-| **放下** | 先停泵，再开电磁阀脉冲进气放料 | `回车` |
-| **急停** | 四路立刻全关 | `Esc` |
+| **CH0 (`P1`)** | Vacuum Pump / Suction Cup #1 signal | `2400 us` (180°) = ON, `544 us` (0°) = OFF |
+| **CH1 (`P2`)** | Vacuum Pump / Suction Cup #2 signal | Synchronized with CH0 (`P1`) |
+| **CH2 (`P3`)** | Solenoid Valve #1 signal | `2400 us` (180°) = Release air, `544 us` (0°) = OFF |
+| **CH3 (`P4`)** | Solenoid Valve #2 signal | Synchronized with CH2 (`P3`) |
+| **GND** | External power supply negative | **Common ground required** |
 
-- 顶部三个指示灯：**服务**（网页与后端连通）、**串口**（端口已打开）、**设备**（开发板握手成功）
-- 中间两盏状态灯实时显示吸盘和电磁阀的真实通断状态
-- 参数改动后 0.45 秒自动下发到设备并保存，下次启动仍然生效
+> **Power Warning**: Vacuum pumps and solenoid valves typically draw 300 mA – 1 A or more. **Never power them from the XIAO ESP32 or a USB port.** Always use an independent external power supply with a shared GND.
 
-### 参数
+### Control Signal Principle
 
-| 参数 | 默认 | 含义 |
+Most commercial suction pump/valve control boards expect a **50 Hz servo-style PWM signal** (20 ms period). The firmware drives PCA9685 at `2400 us` (ON) and `544 us` (OFF), matching standard Arduino `Servo.write(180 / 0)`.
+
+If your actuator driver is a simple two-wire switch (relay / MOSFET), switch **Output Mode** to `digital` (PCA9685 hardware FULL-ON / FULL-OFF) directly in the web UI — no rewiring or reflashing required.
+
+---
+
+## Prerequisites
+
+- **Python 3.10+**
+- **Host dependencies**:
+  ```bash
+  python3 -m pip install -r host/requirements.txt
+  # Optional: for browser E2E tests (websocket-client)
+  python3 -m pip install -r host/requirements-dev.txt
+  ```
+- **PlatformIO Core (`pio`)** (for building/flashing firmware and running native C++ unit tests):
+  ```bash
+  python3 -m pip install platformio
+  ```
+- **Linux serial permissions**: Make sure your user is in the `dialout` (Debian/Ubuntu) or `uucp` (Arch) group, then re-login:
+  ```bash
+  sudo usermod -aG dialout "$USER"   # Debian / Ubuntu
+  # or: sudo usermod -aG uucp "$USER" # Arch Linux
+  ```
+- **Windows users**: Instead of `./scripts/*.sh`, invoke `pio` and `python` directly (examples below).
+
+---
+
+## Build, Test & Flash Firmware (PlatformIO)
+
+Pre-configured environments in [firmware/platformio.ini](firmware/platformio.ini):
+
+| Env | Target Board | Notes |
 |---|---|---|
-| 吸取保持时长 | `0` | **0 = 一直吸住，直到点「放下」**；填正数则到点自动停 |
-| 放气脉冲时长 | `800` | 电磁阀进气多久后自动关闭，与厂家参考代码一致 |
-| 看门狗超时 | `15000` | 超过这么久没收到命令就自动全关；`0` = 关闭 |
-| 输出模式 | `servo` | `servo` = 舵机信号（厂家模块）；`digital` = 普通高低电平 |
+| `xiao_esp32c3` (default) | Seeed Studio XIAO ESP32C3 | `espressif32@6.11.0` + Arduino |
+| `xiao_esp32s3` | Seeed Studio XIAO ESP32S3 | `espressif32@6.11.0` + Arduino |
+| `xiao_esp32c6` | Seeed Studio XIAO ESP32C6 | `pioarduino` (Arduino-ESP32 3.x) |
+| `native` | Host C++ unit tests | No hardware required; tests state machine, interlocks, watchdog & protocol |
+
+```bash
+# 1. Run hardware-free firmware unit tests
+pio test -d firmware -e native
+
+# 2. Build only (switch board with -e)
+./scripts/flash.sh -e xiao_esp32c3 --build-only
+# Windows / cross-platform equivalent:
+pio run -d firmware -e xiao_esp32c3
+
+# 3. Build and flash (auto-detects serial port, or pass -p)
+./scripts/flash.sh -e xiao_esp32c3
+./scripts/flash.sh -e xiao_esp32s3 -p /dev/ttyACM0
+# Windows equivalent:
+pio run -d firmware -e xiao_esp32c3 -t upload
+```
 
 ---
 
-## 六、安全机制
+## Start the Host Service
 
-1. **上电即关闭**：固件启动第一时间把四路置为「关」，不会一插电就吸住。
-2. **看门狗**：桥接服务每 1.5 秒发一次心跳。如果服务崩溃、电脑休眠或 USB 掉线，
-   开发板会在看门狗超时后**自动关闭全部四路输出**，避免气泵一直空转烧毁。
-   已实测：用 `kill -9` 硬杀服务进程后，气泵在超时后自动停止。
-   为防止误触发，看门狗有 **6000 ms 安全下限**（必须显著大于心跳间隔），设置更小的值会被自动抬高并提示。
-3. **退出即断电**：`Ctrl+C` 停止服务时会先发送 `STOP`。
-4. **仅本机可访问**：服务只绑定 `127.0.0.1`，局域网内其他设备访问不到。
+```bash
+./scripts/run.sh --open
+# Windows / cross-platform equivalent:
+python3 host/bridge/bridge.py --open
+```
 
-> 注意：页面关闭但服务仍在运行时，吸盘**保持当前状态**（不会自动放下）。
-> 这是有意设计——避免误关网页就掉件。要立即松开请点「急停」。
+Open **http://127.0.0.1:8787** in your browser. Press `Ctrl+C` to stop (automatically sends `STOP` to shut off all channels before exiting).
+
+Common flags:
+
+```bash
+python3 host/bridge/bridge.py --list                          # List candidate serial ports
+python3 host/bridge/bridge.py --port /dev/ttyACM0             # Specify port (macOS: /dev/cu.usbmodem*, Windows: COM3)
+python3 host/bridge/bridge.py --http-port 8899                # Custom HTTP port
+python3 host/bridge/bridge.py --config ./my-settings.json     # Custom settings file path
+```
 
 ---
 
-## 七、串口协议（可直接用串口工具调试）
+## Web UI Controls & Parameters
 
-115200 8N1，命令以 `\n` 结尾，不区分大小写。设备回 JSON。
+| Action | Behavior | Shortcut |
+|---|---|---|
+| **Pick (吸取)** | Closes valves first, then activates both suction pumps | `Space` |
+| **Drop (放下)** | Stops pumps first, then pulses both solenoid valves to release | `Enter` |
+| **E-Stop (急停)** | Immediately shuts off all channels | `Esc` |
 
-| 命令 | 作用 |
+Parameters are synced to the device automatically (0.45 s debounce) and persisted to `~/.config/electronic-sucker/settings.json` (or `--config`):
+
+| Parameter | Default | Description |
+|---|---|---|
+| `pick_ms` | `0` | **0 = hold suction until `DROP`**; positive value auto-stops after N ms |
+| `drop_ms` | `800` | Air-release valve pulse duration (ms) |
+| `watchdog` | `15000` | Auto-shutoff timeout if host stops sending commands; `0` = disabled (non-zero floor: `6000` ms) |
+| `mode` | `servo` | `servo` = 50 Hz servo pulse width; `digital` = PCA9685 FULL-ON / FULL-OFF |
+
+---
+
+## Safety Mechanisms
+
+Safety failsafes live in the **firmware**, never solely in the browser:
+
+1. **Immediate All-Off on Boot**: Because PCA9685 holds its own PWM registers across MCU resets, `setup()` initializes I2C and forces all 16 PCA9685 channels to hardware FULL-OFF *before* initializing USB serial.
+2. **Firmware Watchdog**: The host bridge sends a `PING` heartbeat every 1.5 s. If the host crashes, sleeps, or USB is unplugged, the firmware autonomously turns off all outputs once the timeout expires. Both firmware and host enforce a **6000 ms minimum non-zero watchdog floor** (4× heartbeat interval).
+3. **Non-Blocking USB-CDC**: Sets `Serial.setTxTimeoutMs(10)` so unplugging USB never stalls `loop()` or delays the watchdog.
+4. **Clean Shutdown & Localhost Binding**: Sends `STOP` on `SIGINT`/`SIGTERM`, and binds HTTP to `127.0.0.1` by default.
+
+---
+
+## Serial Protocol
+
+`115200 8N1`, newline-terminated (`\n`), case-insensitive commands. The device responds with single-line JSON.
+
+| Command | Description |
 |---|---|
-| `PICK [ms]` | 两路吸盘同时开；`ms > 0` 到点自动关，缺省用 `pick_ms` |
-| `DROP [ms]` | 吸盘关 + 两路电磁阀脉冲进气放料 |
-| `STOP` | 四路全关 |
-| `TEST P1\|P2\|V1\|V2 [ms]` | **单独点动一路**，装机时用来核对哪根线接在哪个口（上限 10 秒） |
-| `SET pick_ms N` | 吸取保持时长，`0` = 保持到 `DROP` |
-| `SET drop_ms N` | 放气脉冲时长 |
-| `SET watchdog N` | 看门狗超时，`0` = 关闭 |
-| `MODE servo\|digital` | 切换输出模式 |
-| `STATUS` | 回传一行状态 JSON |
-| `PING` | 心跳，回 `PONG` |
-
-状态变化时固件会主动上报：
-
-```json
-{"ev":"state","pump":1,"valve":0,"pick_ms":0,"drop_ms":800,"watchdog":15000,"mode":"servo","test":"-","up":123456}
-```
+| `PICK [ms]` | Turn on both pumps (`ms > 0` auto-stops after duration; omitted uses `pick_ms`) |
+| `DROP [ms]` | Turn off pumps, then pulse both solenoid valves |
+| `STOP` / `OFF` | Immediately turn off all channels |
+| `TEST P1\|P2\|V1\|V2 [ms]` | Jog a single channel for wiring verification (max 10 s) |
+| `SET pick_ms N` | Set default pick hold duration (`0` = hold until `DROP`) |
+| `SET drop_ms N` | Set valve release pulse duration |
+| `SET watchdog N` | Set watchdog timeout (`0` = off; `1..5999` clamped to `6000`) |
+| `MODE servo\|digital` | Switch output signal mode |
+| `STATUS` | Emit current JSON state line |
+| `PING` | Heartbeat; replies `PONG` |
 
 ---
 
-## 八、测试工具
+## Testing
 
 ```bash
-python3 tools/serial_test.py --seq    # 不经过网页，直接串口跑一遍动作序列
-python3 tools/ui_test.py              # 用 Chrome 真实加载网页、真实点击按钮做端到端验证
-```
+# Hardware-free unit tests (firmware + host bridge)
+pio test -d firmware -e native
+python3 -m unittest discover -s tests/unit -v
 
-`ui_test.py` 需要服务已在运行，会真实驱动一次吸盘和电磁阀（约 5 秒）。
+# Hardware-in-the-loop (HIL) serial sequence & watchdog stress regression
+python3 tests/hil/serial_test.py --seq
+python3 tests/hil/serial_test.py --stress 40
 
----
-
-## 九、故障排查
-
-| 现象 | 原因与处理 |
-|---|---|
-| 顶部「串口」灯红，提示打开失败 | Arduino IDE 的串口监视器正开着，会独占端口，先关掉它 |
-| 「串口」亮但「设备」不亮 | 固件没跑起来，重新执行 `./scripts/flash.sh` |
-| 找不到串口 | 换一根 USB 线（有些线只能供电不能传数据）；`./scripts/run.sh --list` 确认 |
-| 点击没反应 | 看网页运行日志里的报错；确认外部电源已开、共地已接 |
-| 吸盘动作方向相反 | 模块电平定义不同，把固件里的 `ANGLE_ON` / `ANGLE_OFF` 对调（0 ↔ 180）后重新烧录 |
-| 舵机信号驱动无效 | 在网页把「输出模式」改成 `digital` 再试 |
-| 端口号不是 wchusbserial | 用 `./scripts/run.sh --list` 查看实际端口并 `--port` 指定 |
-
----
-
-## 十、目录结构
-
-```
-sucker/
-├── firmware/sucker/sucker.ino    Arduino 固件
-├── bridge/bridge.py              串口桥接服务 + HTTP/SSE 接口
-├── web/index.html                控制网页（单文件，无构建步骤）
-├── tools/serial_test.py          串口自测
-├── tools/ui_test.py              浏览器端到端测试
-├── scripts/setup.sh              安装工具链
-├── scripts/flash.sh              编译并上传固件
-├── scripts/run.sh                启动服务
-├── .agents/skills/               项目级 agent skill（选自 pstack，MIT）
-├── AGENTS.md                     给 agent 的仓库规则与验证命令
-└── arduino-cli.yaml              项目本地工具链配置
+# Browser end-to-end test (requires host bridge running with hardware connected)
+python3 tests/e2e/ui_test.py
 ```
 
 ---
 
-## 许可
+## Directory Structure
 
-[MIT License](LICENSE) © 2026 Allenkzl
+```text
+Electronic-Sucker/
+├── firmware/                       PlatformIO firmware (XIAO ESP32 + PCA9685)
+│   ├── platformio.ini              Environments: xiao_esp32c3 / xiao_esp32s3 / xiao_esp32c6 / native
+│   ├── include/
+│   │   ├── config.h                I2C address, 50 Hz pulse widths, channel map, defaults
+│   │   └── output_driver.h         Hardware output abstraction interface
+│   ├── lib/sucker_core/            Pure C++ state machine, watchdog & protocol (no HW deps)
+│   ├── src/
+│   │   ├── main.cpp                USB-CDC main loop
+│   │   └── pca9685_driver.h/.cpp   Grove PCA9685 I2C driver
+│   └── test/test_controller/       Native host unit tests (Unity)
+├── host/
+│   ├── requirements.txt            Runtime Python dependencies (pyserial)
+│   ├── requirements-dev.txt        Dev/E2E Python dependencies (websocket-client)
+│   ├── bridge/bridge.py            Serial bridge + HTTP/SSE server
+│   └── web/index.html              Single-file web UI (no build step)
+├── tests/
+│   ├── unit/test_bridge.py         Hardware-free host bridge unit tests
+│   ├── hil/serial_test.py          Hardware-in-the-loop serial & watchdog stress tests
+│   └── e2e/ui_test.py              Chrome CDP end-to-end UI tests
+├── scripts/
+│   ├── flash.sh                    PlatformIO build & flash helper
+│   └── run.sh                      Host bridge launcher
+├── docs/
+│   └── architecture.md             Detailed architecture, protocol & defect records (ZH)
+├── README.md                       English documentation
+├── README_zh.md                    Chinese documentation
+└── LICENSE                         MIT License
+```
 
-> 免责声明：本项目控制的是真实的物理设备。气泵与电磁阀必须由独立电源供电并与
-> Arduino 共地，请勿从开发板 5V 引脚取电。使用前请确认急停可用、看门狗已启用。
+---
+
+## Maintainers & Contributors
+
+- **Organization**: Seeed Solution
+- **Maintainer**: [@love4yzp](https://github.com/love4yzp)
+- **Contributors**: [@love4yzp](https://github.com/love4yzp), [@Allenkzl](https://github.com/Allenkzl), [@suharvest](https://github.com/suharvest)
+
+---
+
+## License
+
+[MIT License](LICENSE) © 2026 Seeed Studio (Seeed Solution)
+
+> **Safety Disclaimer**: This project controls physical pneumatic actuators. Pumps and solenoid valves must be powered by an independent power supply sharing GND with the XIAO / PCA9685. Never draw actuator power from the MCU board. Verify emergency stop and watchdog operation before unattended use.

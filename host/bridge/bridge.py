@@ -2,15 +2,15 @@
 """
 电子吸盘控制器 —— 串口桥接服务
 
-   浏览器网页  <--HTTP/SSE-->  本服务  <--串口 115200-->  Arduino Uno
+   浏览器网页  <--HTTP/SSE-->  本服务  <--串口 115200-->  XIAO ESP32 (+ PCA9685)
 
 只依赖 Python 标准库 + pyserial，不需要 npm、不需要编译。
 
 用法:
-    python3 bridge/bridge.py                  # 自动找串口，监听 127.0.0.1:8787
-    python3 bridge/bridge.py --list           # 只列出候选串口
-    python3 bridge/bridge.py --port /dev/cu.wchusbserial1110
-    python3 bridge/bridge.py --http-port 8787 --open
+    python3 host/bridge/bridge.py                  # 自动找串口，监听 127.0.0.1:8787
+    python3 host/bridge/bridge.py --list           # 只列出候选串口
+    python3 host/bridge/bridge.py --port /dev/ttyACM0
+    python3 host/bridge/bridge.py --http-port 8787 --open
 
 HTTP 接口（只绑定 127.0.0.1，局域网访问不到）:
     GET  /                      控制网页
@@ -44,9 +44,20 @@ except ImportError:  # pragma: no cover
     print("缺少 pyserial，请先执行: python3 -m pip install pyserial", file=sys.stderr)
     raise SystemExit(2)
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WEB_DIR = os.path.join(ROOT, "web")
-SETTINGS_FILE = os.path.join(ROOT, "bridge", "settings.json")
+HOST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEB_DIR = os.path.join(HOST_DIR, "web")
+
+
+def default_settings_path() -> str:
+    """默认把运行时配置写到用户配置目录，避免污染源码树。"""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "electronic-sucker", "settings.json")
+
+
+SETTINGS_FILE = default_settings_path()
 
 
 class QuietHTTPServer(ThreadingHTTPServer):
@@ -88,11 +99,11 @@ def clamp_watchdog(value) -> int:
     return max(MIN_WATCHDOG_MS, v)
 
 PORT_PATTERNS = [
-    "/dev/cu.wchusbserial*",   # CH340（本机这块 Uno 兼容板）
-    "/dev/cu.usbmodem*",       # 原厂 Uno / 其他 USB CDC
-    "/dev/cu.usbserial*",      # FTDI
-    "/dev/ttyACM*",
-    "/dev/ttyUSB*",
+    "/dev/ttyACM*",            # Linux: XIAO ESP32 原生 USB-CDC
+    "/dev/cu.usbmodem*",       # macOS: XIAO ESP32 原生 USB-CDC
+    "/dev/ttyUSB*",            # Linux: USB-UART 桥接芯片
+    "/dev/cu.wchusbserial*",   # macOS: CH340
+    "/dev/cu.usbserial*",      # macOS: FTDI / CP210x
 ]
 PORT_BLOCKLIST = ("Bluetooth", "debug-console", "wlan-debug")
 
@@ -102,8 +113,9 @@ PORT_BLOCKLIST = ("Bluetooth", "debug-console", "wlan-debug")
 class SerialBridge:
     """串口连接 + 状态管理 + 事件广播。线程安全。"""
 
-    def __init__(self, port: str | None):
+    def __init__(self, port: str | None, settings_file: str | None = None):
         self.forced_port = port
+        self.settings_file = settings_file or SETTINGS_FILE
         self.ser: serial.Serial | None = None
         self.lock = threading.Lock()
         self.subscribers: set[queue.Queue] = set()
@@ -163,7 +175,7 @@ class SerialBridge:
 
     def _load_settings(self):
         try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            with open(self.settings_file, "r", encoding="utf-8") as f:
                 saved = json.load(f)
             for k in DEFAULT_SETTINGS:
                 if k in saved:
@@ -174,8 +186,9 @@ class SerialBridge:
 
     def _save_settings(self):
         try:
-            os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            parent = os.path.dirname(os.path.abspath(self.settings_file))
+            os.makedirs(parent, exist_ok=True)
+            with open(self.settings_file, "w", encoding="utf-8") as f:
                 json.dump(self.settings, f, ensure_ascii=False, indent=2)
         except OSError as e:
             self.emit("settings", f"设置保存失败: {e}", "warn")
@@ -248,7 +261,7 @@ class SerialBridge:
             except (serial.SerialException, OSError) as e:
                 hint = ""
                 if "busy" in str(e).lower() or "permission" in str(e).lower():
-                    hint = "（检查 Arduino IDE 的串口监视器是否还开着，它会独占端口）"
+                    hint = "（检查串口监视器 / pio device monitor 是否正占用端口，或当前用户是否在 uucp/dialout 组）"
                 msg = f"打开 {port} 失败: {e}{hint}"
                 if self.state["last_error"] != msg:
                     self.emit("serial", msg, "error")
@@ -263,8 +276,8 @@ class SerialBridge:
             self.emit("serial", f"已打开串口 {port} @ {BAUD}")
             self.broadcast_state()
 
-            # 握手：原厂 Uno 打开串口会因 DTR 复位并打印 READY；
-            # 但本机这块 CH340 板不复位，所以补发一个 PING，认 PONG 也算就绪。
+            # 握手：部分开发板（如原生 USB-CDC）打开串口不会复位打印 READY，
+            # 因此补发 PING，收到 READY 或 PONG 任一即视为就绪。
             deadline = time.time() + READY_TIMEOUT_SEC
             try:
                 ser.write(b"PING\n")
@@ -361,7 +374,10 @@ class SerialBridge:
         elif msg.get("ev") == "watchdog":
             self.emit("device", "看门狗触发：长时间无命令，已自动关闭全部输出", "warn")
         elif msg.get("ev") == "boot":
-            self.emit("device", f"固件启动 {msg.get('fw')}（吸盘 {msg.get('pump_pin')} / 电磁阀 {msg.get('valve_pin')}）")
+            board = msg.get("board")
+            driver = msg.get("driver")
+            extra = f" · {board} / {driver}" if (board or driver) else ""
+            self.emit("device", f"固件启动 {msg.get('fw')}{extra}（吸盘 {msg.get('pump_pin')} / 电磁阀 {msg.get('valve_pin')}）")
         elif "ok" in msg:
             self.emit("device", f"设备确认 {msg['ok']}")
         elif "err" in msg:
@@ -378,10 +394,12 @@ def candidate_ports() -> list[str]:
                 continue
             if p not in found:
                 found.append(p)
-    # 再拿 pyserial 的枚举结果补一遍（带 VID:PID 描述）
+    # 再拿 pyserial 的枚举结果补一遍（仅纳入带 USB VID 或非板载虚拟 ttyS* 的端口）
     for info in list_ports.comports():
         p = info.device
         if any(b in p for b in PORT_BLOCKLIST):
+            continue
+        if p.startswith("/dev/ttyS") and info.vid is None:
             continue
         if p not in found:
             found.append(p)
@@ -391,7 +409,7 @@ def candidate_ports() -> list[str]:
 def find_port() -> str | None:
     ports = candidate_ports()
     for p in ports:
-        if "wchusbserial" in p or "usbmodem" in p:
+        if "ttyACM" in p or "usbmodem" in p or "wchusbserial" in p:
             return p
     return ports[0] if ports else None
 
@@ -563,9 +581,10 @@ def make_handler(bridge: SerialBridge):
 
 def main():
     ap = argparse.ArgumentParser(description="电子吸盘串口桥接服务")
-    ap.add_argument("--port", help="指定串口设备，例如 /dev/cu.wchusbserial1110")
+    ap.add_argument("--port", help="指定串口设备，例如 /dev/ttyACM0 或 /dev/cu.usbmodem14101")
     ap.add_argument("--http-port", type=int, default=8787, help="网页端口，默认 8787")
     ap.add_argument("--host", default="127.0.0.1", help="绑定地址，默认仅本机")
+    ap.add_argument("--config", default=None, help="参数配置文件路径，默认 ~/.config/electronic-sucker/settings.json")
     ap.add_argument("--list", action="store_true", help="列出候选串口后退出")
     ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = ap.parse_args()
@@ -583,7 +602,7 @@ def main():
         print(f"找不到网页目录: {WEB_DIR}", file=sys.stderr)
         return 2
 
-    bridge = SerialBridge(args.port)
+    bridge = SerialBridge(args.port, settings_file=args.config)
     threading.Thread(target=bridge.run, name="serial", daemon=True).start()
 
     httpd = QuietHTTPServer((args.host, args.http_port), make_handler(bridge))
