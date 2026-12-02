@@ -705,43 +705,32 @@ def make_handler(bridge: SerialBridge):
     return Handler
 
 
-def main():
-    ap = argparse.ArgumentParser(description="电子吸盘串口桥接服务")
-    ap.add_argument("--port", help="指定串口设备，例如 /dev/ttyACM0 或 /dev/cu.usbmodem14101")
-    ap.add_argument("--http-port", type=int, default=8787, help="网页端口，默认 8787")
-    ap.add_argument("--host", default="127.0.0.1", help="绑定地址，默认仅本机 127.0.0.1")
-    ap.add_argument("--lan", action="store_true",
-                    help="开放局域网访问（等价 --host 0.0.0.0）；HTTP 接口无认证，请确认网络环境可信")
-    ap.add_argument("--config", default=None, help="参数配置文件路径，默认 ~/.config/electronic-sucker/settings.json")
-    ap.add_argument("--list", action="store_true", help="列出候选串口后退出")
-    ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
-    args = ap.parse_args()
-
-    if args.lan and args.host == "127.0.0.1":
-        args.host = "0.0.0.0"
-
-    if args.list:
-        ports = candidate_ports()
-        if not ports:
-            print("没有发现串口设备")
-        for p in ports:
-            mark = "  <-- 将使用" if p == (args.port or find_port()) else ""
-            print(f"  {p}{mark}")
-        return 0
+def serve(
+    *,
+    port: str | None = None,
+    http_port: int = 8787,
+    host: str = "127.0.0.1",
+    lan: bool = False,
+    config: str | None = None,
+    open_browser: bool = False,
+) -> int:
+    """前台启动串口桥接与浏览器控制服务，收到 SIGINT/SIGTERM 时下发 STOP 安全退出。"""
+    if lan and host == "127.0.0.1":
+        host = "0.0.0.0"
 
     if not os.path.isdir(WEB_DIR):
         print(f"找不到网页目录: {WEB_DIR}", file=sys.stderr)
         return 2
 
-    bridge = SerialBridge(args.port, settings_file=args.config)
+    bridge = SerialBridge(port, settings_file=config)
     threading.Thread(target=bridge.run, name="serial", daemon=True).start()
 
-    httpd = QuietHTTPServer((args.host, args.http_port), make_handler(bridge))
+    httpd = QuietHTTPServer((host, http_port), make_handler(bridge))
     httpd.daemon_threads = True
 
-    lan_open = args.host not in ("127.0.0.1", "localhost")
+    lan_open = host not in ("127.0.0.1", "localhost")
     bridge.lan_open = lan_open
-    bridge.http_urls = service_urls(args.host, args.http_port)
+    bridge.http_urls = service_urls(host, http_port)
 
     print("=" * 62)
     print("  电子吸盘控制器")
@@ -751,11 +740,11 @@ def main():
         print(f"             {extra}{note}")
     if lan_open:
         print("  ⚠ 已开放局域网：HTTP 接口无认证，局域网内任何设备都能控制气泵/电磁阀")
-    print(f"  串口     : {args.port or '自动探测'}")
+    print(f"  串口     : {port or '自动探测'}")
     print("  停止服务 : Ctrl+C")
     print("=" * 62, flush=True)  # 重定向到文件/日志收集时也能立刻看到横幅
 
-    if args.open:
+    if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(bridge.http_urls[0])).start()
 
     def shutdown(signum, frame):
@@ -776,6 +765,37 @@ def main():
         bridge._send("STOP")
         print("已停止。")
     return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="电子吸盘串口桥接服务")
+    ap.add_argument("--port", help="指定串口设备，例如 /dev/ttyACM0 或 /dev/cu.usbmodem14101")
+    ap.add_argument("--http-port", type=int, default=8787, help="网页端口，默认 8787")
+    ap.add_argument("--host", default="127.0.0.1", help="绑定地址，默认仅本机 127.0.0.1")
+    ap.add_argument("--lan", action="store_true",
+                    help="开放局域网访问（等价 --host 0.0.0.0）；HTTP 接口无认证，请确认网络环境可信")
+    ap.add_argument("--config", default=None, help="参数配置文件路径，默认 ~/.config/electronic-sucker/settings.json")
+    ap.add_argument("--list", action="store_true", help="列出候选串口后退出")
+    ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    args = ap.parse_args()
+
+    if args.list:
+        ports = candidate_ports()
+        if not ports:
+            print("没有发现串口设备")
+        for p in ports:
+            mark = "  <-- 将使用" if p == (args.port or find_port()) else ""
+            print(f"  {p}{mark}")
+        return 0
+
+    return serve(
+        port=args.port,
+        http_port=args.http_port,
+        host=args.host,
+        lan=args.lan,
+        config=args.config,
+        open_browser=args.open,
+    )
 
 
 if __name__ == "__main__":

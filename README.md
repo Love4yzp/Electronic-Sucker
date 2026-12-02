@@ -62,15 +62,17 @@ CH0+CH1 (P1+P2) = Vacuum Pumps ×2      CH2+CH3 (P3+P4) = Solenoid Valves ×2
 Verify each channel individually after wiring:
 
 ```bash
-uv run tests/hil/serial_test.py "TEST P1 1500"   # Cup #1 pump only
-uv run tests/hil/serial_test.py "TEST P2 1500"   # Cup #2 pump only
-uv run tests/hil/serial_test.py "TEST V1 1500"   # Cup #1 valve click only
-uv run tests/hil/serial_test.py "TEST V2 1500"   # Cup #2 valve click only
+uv run sucker jog P1 1500   # Cup #1 pump only
+uv run sucker jog P2 1500   # Cup #2 pump only
+uv run sucker jog V1 1500   # Cup #1 valve click only
+uv run sucker jog V2 1500   # Cup #2 valve click only
 ```
 
 ---
 
 ## Quick Start
+
+All everyday workflows go through the cross-platform `sucker` CLI (Linux / macOS / Windows). Run via `uv run sucker ...` inside the repo, or install globally once with `uv tool install -e .`.
 
 ### 1. Prerequisites
 
@@ -81,29 +83,34 @@ uv run tests/hil/serial_test.py "TEST V2 1500"   # Cup #2 valve click only
   # sudo usermod -aG uucp "$USER"    # Arch Linux
   ```
 
-### 2. Flash Firmware
+### 2. Build, Flash & Monitor Firmware
 
 Supported `-e` environments in [firmware/platformio.ini](firmware/platformio.ini): `xiao_esp32c3` (default), `xiao_esp32s3`, `xiao_esp32c6`.
 
 ```bash
-./scripts/flash.sh                       # xiao_esp32c3, auto-detect port
-./scripts/flash.sh -e xiao_esp32s3       # specify board (-h for all options)
-
-# Windows / without bash:
-uvx --from platformio pio run -d firmware -e xiao_esp32c3 -t upload
+uv run sucker build                      # build only (default: xiao_esp32c3)
+uv run sucker flash                      # build & flash, auto-detect port
+uv run sucker flash -e xiao_esp32s3      # specify board (-p for port)
+uv run sucker monitor                    # open 115200 serial monitor (Ctrl+C to exit)
 ```
 
-### 3. Start Service
+### 3. Start Web Service & Check Status
 
 ```bash
-./scripts/run.sh --open
-# Windows / without bash:
-uv run host/bridge/bridge.py --open
+uv run sucker web --open                 # foreground bridge + UI (binds 0.0.0.0 for LAN/NetBird by default; --no-lan for local only)
 ```
 
-Open **http://127.0.0.1:8787** (`Ctrl+C` stops the service and shuts off all channels). Run `uv run host/bridge/bridge.py --help` for CLI options.
+Open **http://127.0.0.1:8787** (`Ctrl+C` stops the service and shuts off all channels). Common CLI commands:
 
-- **Shortcuts**: `Space` = Pick, `Enter` = Drop, `Esc` = E-Stop.
+```bash
+uv run sucker ports                      # list candidate serial ports
+uv run sucker status                     # check pump/valve/device output status (Web API first, else serial)
+uv run sucker status --watch             # continuously refresh status (Ctrl+C to exit)
+uv run sucker pick / drop / stop         # quick pick / drop / E-Stop from terminal
+uv run sucker --help                     # show all commands and options
+```
+
+- **Web shortcuts**: `Space` = Pick, `Enter` = Drop, `Esc` = E-Stop.
 
 ---
 
@@ -168,15 +175,14 @@ Electronic-Sucker/
 │   │   └── pca9685_driver.h/.cpp   PCA9685 I2C driver
 │   └── test/test_controller/       Native C++ unit tests
 ├── host/
+│   ├── cli.py                      Cross-platform Typer CLI entrypoint (sucker)
 │   ├── bridge/bridge.py            Serial bridge + HTTP/SSE server
 │   └── web/index.html              Single-file web UI
 ├── tests/
 │   ├── unit/test_bridge.py         Host bridge unit tests
+│   ├── unit/test_cli.py            CLI unit tests
 │   ├── hil/serial_test.py          HIL serial & watchdog stress tests
 │   └── e2e/ui_test.py              Browser E2E tests
-├── scripts/
-│   ├── flash.sh                    Build & flash helper
-│   └── run.sh                      Host bridge launcher
 ├── docs/
 │   └── architecture.md             Detailed architecture & defect records (ZH)
 ├── README.md

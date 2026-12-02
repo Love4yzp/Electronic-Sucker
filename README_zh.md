@@ -62,15 +62,17 @@ CH0+CH1 (P1+P2) = 吸盘（气泵）×2      CH2+CH3 (P3+P4) = 电磁阀 ×2
 接完线后建议逐路点动核对：
 
 ```bash
-uv run tests/hil/serial_test.py "TEST P1 1500"   # 吸盘 1 气泵
-uv run tests/hil/serial_test.py "TEST P2 1500"   # 吸盘 2 气泵
-uv run tests/hil/serial_test.py "TEST V1 1500"   # 吸盘 1 电磁阀
-uv run tests/hil/serial_test.py "TEST V2 1500"   # 吸盘 2 电磁阀
+uv run sucker jog P1 1500   # 吸盘 1 气泵
+uv run sucker jog P2 1500   # 吸盘 2 气泵
+uv run sucker jog V1 1500   # 吸盘 1 电磁阀
+uv run sucker jog V2 1500   # 吸盘 2 电磁阀
 ```
 
 ---
 
 ## 三、快速开始
+
+项目提供跨平台统一 CLI `sucker`（Linux / macOS / Windows 通用）；仓库内直接用 `uv run sucker ...`，如需全局命令可执行一次 `uv tool install -e .`。
 
 ### 1. 环境准备
 
@@ -81,29 +83,34 @@ uv run tests/hil/serial_test.py "TEST V2 1500"   # 吸盘 2 电磁阀
   # sudo usermod -aG uucp "$USER"    # Arch Linux
   ```
 
-### 2. 编译与烧录
+### 2. 编译、烧录与串口监视
 
 [firmware/platformio.ini](firmware/platformio.ini) 支持 `-e` 切换板型：`xiao_esp32c3`（默认）、`xiao_esp32s3`、`xiao_esp32c6`。
 
 ```bash
-./scripts/flash.sh                       # 默认 xiao_esp32c3，自动探测串口
-./scripts/flash.sh -e xiao_esp32s3       # 指定板型（-h 查看全部参数）
-
-# Windows / 无 bash 环境：
-uvx --from platformio pio run -d firmware -e xiao_esp32c3 -t upload
+uv run sucker build                      # 仅编译（默认 xiao_esp32c3）
+uv run sucker flash                      # 编译并烧录，自动探测串口
+uv run sucker flash -e xiao_esp32s3      # 指定板型（-p 可指定串口）
+uv run sucker monitor                    # 打开 115200 串口监视器（Ctrl+C 退出）
 ```
 
-### 3. 启动服务
+### 3. 启动 Web 服务与查看状态
 
 ```bash
-./scripts/run.sh --open
-# Windows / 无 bash 环境：
-uv run host/bridge/bridge.py --open
+uv run sucker web --open                 # 前台启动 Web 桥接（默认开放局域网/NetBird，--no-lan 仅本机）
 ```
 
-浏览器打开 **http://127.0.0.1:8787**（`Ctrl+C` 停止并自动关闭全部输出）。更多命令行参数见 `uv run host/bridge/bridge.py --help`。
+浏览器打开 **http://127.0.0.1:8787**（`Ctrl+C` 停止并自动关闭全部输出）。常用控制台命令：
 
-- **快捷键**：`空格` 吸取、`回车` 放下、`Esc` 急停。
+```bash
+uv run sucker ports                      # 列出候选串口
+uv run sucker status                     # 查看吸盘/电磁阀/连接状态（优先走 Web API，否则直连串口）
+uv run sucker status --watch             # 持续刷新状态（Ctrl+C 退出）
+uv run sucker pick / drop / stop         # 终端快捷吸取 / 放下 / 急停
+uv run sucker --help                     # 查看全部子命令与参数
+```
+
+- **网页快捷键**：`空格` 吸取、`回车` 放下、`Esc` 急停。
 
 ---
 
@@ -168,15 +175,14 @@ Electronic-Sucker/
 │   │   └── pca9685_driver.h/.cpp   PCA9685 I2C 驱动
 │   └── test/test_controller/       native 单元测试
 ├── host/
+│   ├── cli.py                      Typer 跨平台统一控制台入口（sucker）
 │   ├── bridge/bridge.py            串口桥接服务 + HTTP/SSE 接口
 │   └── web/index.html              单文件控制网页
 ├── tests/
 │   ├── unit/test_bridge.py         桥接服务单元测试
+│   ├── unit/test_cli.py            CLI 单元测试
 │   ├── hil/serial_test.py          真机串口与看门狗压测
 │   └── e2e/ui_test.py              浏览器端到端测试
-├── scripts/
-│   ├── flash.sh                    编译 / 烧录脚本
-│   └── run.sh                      启动服务脚本
 ├── docs/
 │   └── architecture.md             架构设计、协议说明与缺陷记录
 ├── README.md

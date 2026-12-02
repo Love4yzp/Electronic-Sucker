@@ -7,7 +7,7 @@
 | 所属团队 | Seeed Solution |
 | 硬件 | Seeed Studio XIAO ESP32 系列（C3 / S3 / C6）+ Grove 16-Channel PWM Driver (PCA9685) + 电子吸盘（气泵）+ 电磁阀 |
 | 固件工具链 | PlatformIO（Arduino 框架，支持 `xiao_esp32c3` / `xiao_esp32s3` / `xiao_esp32c6` 及 `native` 宿主机单测） |
-| 运行环境 | Linux / macOS / Windows + Python 3.10+（仅需 `pyserial`）+ Chrome/Chromium/Safari |
+| 运行环境 | Linux / macOS / Windows + Python 3.10+（`uv` 管理 `pyserial` + `typer`）+ Chrome/Chromium/Safari |
 
 ---
 
@@ -24,7 +24,7 @@
 9. [缺陷记录](#9-缺陷记录)
 10. [测试体系与验证结果](#10-测试体系与验证结果)
 11. [部署与使用](#11-部署与使用)
-12. [扩展指南与已知限制](#12-扩展指南与已知限制)
+12. [扩展指南、已知限制与后续计划](#12-扩展指南已知限制与后续计划)
 
 ---
 
@@ -53,6 +53,7 @@
 |---|---|---|
 | 硬件 | — | Grove PCA9685 接收 I2C 指令输出 50 Hz 舵机式 PWM，驱动气泵与电磁阀 |
 | 固件 | `firmware/` | PlatformIO 工程：`sucker_core`（协议/状态机/看门狗）+ `pca9685_driver`（I2C 驱动与上电清零） |
+| 控制台 CLI | `host/cli.py` | 跨平台 Typer 统一命令入口（`sucker`）：固件编译/烧录/监视、前台 Web 启动、串口扫描、状态查看与快捷控制 |
 | 桥接 | `host/bridge/bridge.py` | 串口收发、HTTP/SSE 服务、自动重连、心跳 |
 | 前端 | `host/web/index.html` | 交互界面、实时状态渲染 |
 
@@ -168,7 +169,7 @@
      - Serial.begin(115200) 并设置 Serial.setTxTimeoutMs(10)（防 USB 拔线阻塞主循环）
      - 打印 "READY"、"{"ev":"boot",...}"、状态 JSON
 
-② 启动桥接服务  ./scripts/run.sh（或 uv run host/bridge/bridge.py）
+② 启动桥接服务  uv run sucker web（或 uv run host/bridge/bridge.py）
    - 扫描可用串口（优先 ttyACM / usbmodem / wchusbserial，支持 Linux / macOS / Windows）
    - 打开串口并握手：发送 "PING"，收到 "READY" 或 "PONG" 任一即视为就绪
    - 下发持久化配置：SET pick_ms / drop_ms / watchdog，再 MODE
@@ -654,49 +655,56 @@ uv run tests/hil/serial_test.py STATUS PING  # 发指定命令
 
 ## 11. 部署与使用
 
-### 11.1 单元测试与固件编译（PlatformIO / uvx）
+Python 上位机、CLI 与测试依赖统一由根目录 `pyproject.toml` + `uv.lock` 管理（通过 `uv sync` / `uv run` 自动同步），跨平台统一通过 Typer CLI 入口 `sucker` 操作；如需在任意目录直接调用 `sucker`，可执行 `uv tool install -e .`。PlatformIO 会优先调用本机 `pio`，未安装时自动回退到 `uvx --from platformio pio`。
 
-Python 上位机与测试依赖统一由根目录 `pyproject.toml` + `uv.lock` 管理（通过 `uv sync` / `uv run` 自动同步）；PlatformIO 可用 `uvx --from platformio pio` 免安装执行或通过 `uv tool install platformio` 全局安装：
+### 11.1 单元测试与固件编译
 
 ```bash
-uvx --from platformio pio test -d firmware -e native   # 无硬件宿主机核心逻辑单测
-./scripts/flash.sh -e xiao_esp32c3 --build-only        # 仅编译 XIAO ESP32C3
-./scripts/flash.sh -e xiao_esp32s3 --build-only        # 仅编译 XIAO ESP32S3
+uvx --from platformio pio test -d firmware -e native            # 无硬件宿主机核心逻辑单测
+uv run -m unittest discover -s tests/unit -v                   # Python 桥接与 CLI 单测
+uv run sucker build -e xiao_esp32c3                            # 仅编译 XIAO ESP32C3
+uv run sucker build -e xiao_esp32c3 -e xiao_esp32s3            # 一次编译多个板型
 ```
 
-### 11.2 烧录固件
+### 11.2 烧录与串口监视
 
 ```bash
-./scripts/flash.sh -e xiao_esp32c3                    # 自动探测串口
-./scripts/flash.sh -e xiao_esp32s3 -p /dev/ttyACM0    # 指定板型与串口
+uv run sucker flash -e xiao_esp32c3                            # 自动探测串口烧录
+uv run sucker flash -e xiao_esp32s3 -p /dev/ttyACM0            # 指定板型与串口
+uv run sucker monitor                                          # 打开 115200 串口监视器（Ctrl+C 退出）
 ```
 
-### 11.3 启动服务
+### 11.3 启动 Web 控制服务与终端查看状态
 
 ```bash
-./scripts/run.sh --open      # 启动并自动打开浏览器
+uv run sucker web --open      # 前台启动（默认监听 0.0.0.0，横幅与网页列出本机、局域网与 NetBird 地址）并打开浏览器
 ```
 
-访问 **http://127.0.0.1:8787** 。`Ctrl+C` 停止（停止时会先发 `STOP`）。
+默认访问 **http://127.0.0.1:8787** 或横幅列出的局域网 / NetBird 地址。`Ctrl+C` 停止（停止时会先发 `STOP` 关四路输出）。
 
-其他参数：
+常用命令与参数：
 
 ```bash
-./scripts/run.sh --list                # 列出可用串口
-./scripts/run.sh --port /dev/ttyACM0   # 手动指定串口
-./scripts/run.sh --http-port 8899      # 换端口
-./scripts/run.sh --lan                 # 开放局域网访问（默认仅本机；启动横幅与网页会列出全部可达地址）
-./scripts/run.sh --host 0.0.0.0        # 同上，指定绑定地址的写法
+uv run sucker ports                         # 列出候选串口
+uv run sucker web --port /dev/ttyACM0       # 手动指定串口
+uv run sucker web --http-port 8899          # 换端口
+uv run sucker web --no-lan                  # 仅监听 127.0.0.1，不对外开放
+uv run sucker web --host 100.155.52.30      # 仅绑定指定网卡 IP（例如只走 NetBird）
+uv run sucker status                        # 查看当前吸盘（气泵）/电磁阀/连接状态（优先走 Web API，否则直连串口）
+uv run sucker status --watch                # 终端持续刷新状态（Ctrl+C 退出）
+uv run sucker jog P1 1500                   # 单路点动核对接线（P1 / P2 / V1 / V2）
+uv run sucker pick / drop / stop            # 终端快捷吸取 / 放下 / 急停
 ```
 
 ---
 
-## 12. 扩展指南与已知限制
+## 12. 扩展指南、已知限制与后续计划
 
 ### 12.1 已知限制
 
+- **状态上报为开环输出状态**：`pump: 1` 仅表示固件已向 PCA9685 输出开启信号，当前硬件未配备负压/气压传感器或电流采样，无法从物理层面确认吸盘是否已贴合或漏气。
 - **页面关闭但服务仍在运行时，吸盘保持当前状态**。这是有意设计，避免误关网页就掉件；
-  要立即松开请点「急停」。
+  要立即松开请点「急停」或执行 `uv run sucker stop`。
 - **USB-CDC / 非 DTR 复位开发板打开串口时不会重启**，因此握手同时接受 `READY` 和 `PONG`。
 - **看门狗最短 6000 ms**，这是为了和 1500 ms 心跳留足余量（见 §9.2）。
 - 只支持单块开发板；没有做多设备管理。
@@ -714,7 +722,12 @@ uvx --from platformio pio test -d firmware -e native   # 无硬件宿主机核�
 | 远程控制 | `--lan` 暴露到局域网（横幅与网页显示全部可达地址），**但务必自行加认证**，否则任何人都能控制你的设备 |
 | 切换 XIAO ESP32 板型 | 编译烧录时用 `-e xiao_esp32c3` / `xiao_esp32s3` / `xiao_esp32c6` |
 
-### 12.3 给二次开发者的提醒
+### 12.3 后续计划（Roadmap）
+
+- **常驻服务薄封装（Route B，暂缓）**：当前 CLI 保持纯前台运行（`sucker web`），不做应用层进程管理。后续如需命令化常驻管理，可新增 `sucker web start / stop / restart / status / logs`，底层直接委托给操作系统服务管理器（Linux 下生成并调用 `systemctl --user` / `journalctl --user`，按需扩展 macOS `launchd`），禁止在 Python 中自研 fork/PID 守护进程，确保 `SIGTERM` 停服链路稳定触发 `STOP` 关泵。
+- **物理吸附闭环反馈（按需）**：若后续硬件加装负压/气压传感器或气泵电流采样，可在固件 `STATUS` 与前端状态面板扩展真实吸附判定字段，与当前开环输出状态 `pump` 区分展示。
+
+### 12.4 给二次开发者的提醒
 
 1. **改 `loop()` 时守住 §9.1 的教训**：`millis()` 的取值位置与时间比较的符号性。
 2. **看门狗与心跳是一对**：改任意一个都要重新核算余量，下限由 `clamp_watchdog()` 保护。

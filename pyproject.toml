@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "electronic-sucker"
 version = "0.1.0"
@@ -7,12 +11,16 @@ license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "pyserial>=3.5",
+    "typer>=0.15",
 ]
+
+[project.scripts]
+sucker = "host.cli:app"
 
 [dependency-groups]
 dev = [
     "websocket-client>=1.6",
 ]
 
-[tool.uv]
-package = false
+[tool.hatch.build.targets.wheel]
+packages = ["host"]
