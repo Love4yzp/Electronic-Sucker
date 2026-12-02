@@ -1,5 +1,10 @@
-# PlatformIO 构建产物与本地缓存，不入库
+# 固件构建产物、本地缓存与敏感凭证覆盖（绝不入库）
 firmware/.pio/
+firmware/build*/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/sdkconfig.local.defaults
 build/
 
 # Python 虚拟环境、缓存与打包产物
