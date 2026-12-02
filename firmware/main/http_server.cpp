@@ -10,6 +10,7 @@
 #include "esp_http_server.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "lwip/sockets.h"
 #include "net_manager.h"
 #include "sdkconfig.h"
 
@@ -576,8 +577,19 @@ esp_err_t handleWs(httpd_req_t* req) {
     return ESP_OK;
   }
   if (pkt.len >= sucker::SERIAL_LINE_BUF_LEN) {
-    // 负载未读取；同步回复错误帧后返回 ESP_FAIL 主动关闭连接，避免未消费字节破坏后续 WS 帧边界
+    // 先非阻塞排空当前接收缓冲残留字节，避免随后 close(fd) 因未读数据触发 TCP RST 冲掉错误帧
+    uint8_t discard[128];
+    for (int drainIter = 0; drainIter < 16; ++drainIter) {
+      if (recv(fd, discard, sizeof(discard), MSG_DONTWAIT) <= 0) break;
+    }
     wsSendSyncText(req, "{\"err\":\"line_too_long\"}");
+    // 发送标准 WS Close 帧 (1009 Message Too Big) 后优雅断开
+    uint8_t closeCode[2]        = {0x03, 0xF1};  // 1009
+    httpd_ws_frame_t closeFrame = {};
+    closeFrame.type             = HTTPD_WS_TYPE_CLOSE;
+    closeFrame.payload          = closeCode;
+    closeFrame.len              = sizeof(closeCode);
+    httpd_ws_send_frame(req, &closeFrame);
     wsRemoveClient(fd);
     return ESP_FAIL;
   }

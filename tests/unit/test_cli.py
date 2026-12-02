@@ -453,6 +453,66 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(res_st.exit_code, 1)
         self.assertIn("未收到状态 JSON", res_st.output)
 
+    def test_status_displays_ws_control_and_ws_views_and_handles_legacy_missing_fields(self) -> None:
+        with mock.patch.object(cli, "_http_request", return_value=(200, SAMPLE_STATE)):
+            res = runner.invoke(cli.app, ["status", "--host", "10.8.0.137"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn("ws_control=True", res.output)
+        self.assertIn("ws_views=2", res.output)
+
+        legacy_state = json.loads(json.dumps(SAMPLE_STATE))
+        legacy_state["net"].pop("ws_control")
+        legacy_state["net"].pop("ws_views")
+        with mock.patch.object(cli, "_http_request", return_value=(200, legacy_state)):
+            res_legacy = runner.invoke(cli.app, ["status", "--host", "10.8.0.137"])
+        self.assertEqual(res_legacy.exit_code, 0, res_legacy.output)
+        self.assertIn("ws_control=False", res_legacy.output)
+        self.assertIn("ws_views=0", res_legacy.output)
+
+    def test_http_409_control_busy_returns_exit_code_1_while_stop_and_status_succeed(self) -> None:
+        busy_resp = (409, {"err": "control_busy", "detail": "a WebSocket control client is active"})
+        for argv in (
+            ["pick", "--ch", "1", "--host", "10.8.0.137"],
+            ["drop", "800", "--ch", "1", "--host", "10.8.0.137"],
+            ["jog", "P1", "500", "--host", "10.8.0.137"],
+            ["config", "--drop-ms", "600", "--host", "10.8.0.137"],
+            ["wifi", "--reset", "--host", "10.8.0.137"],
+        ):
+            with self.subTest(argv=argv):
+                with mock.patch.object(cli, "_http_request", return_value=busy_resp):
+                    res = runner.invoke(cli.app, argv)
+                self.assertEqual(res.exit_code, 1, res.output)
+                self.assertIn("control_busy", res.output)
+
+        with mock.patch.object(cli, "_http_request", return_value=(200, {"ok": "stop"})):
+            res_stop = runner.invoke(cli.app, ["stop", "--host", "10.8.0.137"])
+        self.assertEqual(res_stop.exit_code, 0, res_stop.output)
+
+    def test_monitor_streams_lines_and_exits_cleanly_on_keyboard_interrupt(self) -> None:
+        class InterruptSerial(FakeSerial):
+            def readline(self) -> bytes:
+                if self._responses:
+                    return self._responses.pop(0)
+                raise KeyboardInterrupt()
+
+        fake = InterruptSerial(['{"ev":"state","pump":[0,0]}'])
+        with mock.patch.object(cli, "_open_serial", return_value=("/dev/ttyACM0", fake)):
+            res = runner.invoke(cli.app, ["monitor", "-b", "115200"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        self.assertIn('{"ev":"state","pump":[0,0]}', res.output)
+
+    def test_build_and_flash_propagate_idf_failure_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fw = Path(td)
+            (fw / "CMakeLists.txt").write_text("", encoding="utf-8")
+            (fw / "sdkconfig.defaults").write_text("", encoding="utf-8")
+
+            with mock.patch.object(cli, "_run_idf", return_value=2):
+                res_b = runner.invoke(cli.app, ["build", "--firmware-dir", str(fw), "-t", "esp32c3"])
+                res_f = runner.invoke(cli.app, ["flash", "--firmware-dir", str(fw), "-t", "esp32c3", "-p", "/dev/ttyACM0"])
+            self.assertEqual(res_b.exit_code, 2)
+            self.assertEqual(res_f.exit_code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

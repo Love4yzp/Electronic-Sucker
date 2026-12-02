@@ -296,6 +296,17 @@ def test_ws_roles(host: str) -> None:
 
     opened: list[Any] = []
     try:
+        # 0. 非法 role 值必须返回 invalid_role 且不占用任何槽位
+        bad_role = websocket.create_connection(f"ws://{host}/ws?role=admin", timeout=3.0)
+        opened.append(bad_role)
+        bad_msg = json.loads(bad_role.recv())
+        assert bad_msg.get("err") == "invalid_role", bad_msg
+        bad_role.close()
+        time.sleep(0.15)
+        code, _, body = http_call(host, "GET", "/api/v1/status")
+        st0 = json.loads(body)
+        assert code == 200 and st0["net"]["ws_control"] is False and st0["net"]["ws_views"] == 0, st0
+
         # 1. 默认 /ws（不带 role）必须是 view；禁止 pick/ping，但允许 status 与急停 stop
         v1 = websocket.create_connection(f"ws://{host}/ws", timeout=3.0)
         opened.append(v1)
@@ -314,8 +325,8 @@ def test_ws_roles(host: str) -> None:
         ok_stop = _ws_recv_until(v1, lambda m: m.get("id") == 3)
         assert ok_stop.get("ok") == "stop", ok_stop
 
-        # 2. 建立唯一 control 连接
-        ctrl = websocket.create_connection(f"ws://{host}/ws?role=control", timeout=3.0)
+        # 2. 建立唯一 control 连接（同时验证 role 大小写不敏感）
+        ctrl = websocket.create_connection(f"ws://{host}/ws?role=CONTROL", timeout=3.0)
         opened.append(ctrl)
         assert json.loads(ctrl.recv()) == {"ev": "welcome", "role": "control"}
         st_ctrl = json.loads(ctrl.recv())
@@ -328,23 +339,44 @@ def test_ws_roles(host: str) -> None:
         assert busy_msg.get("err") == "control_busy", busy_msg
         ctrl_dup.close()
 
-        # 4. control 在线时：HTTP pick/ping 返回 409 control_busy，但 status 和 stop 必须返回 200
+        # 4. control 执行 pick -> view 必须收到 state 广播且不收到 control 的单播 ACK；
+        #    control 在线时 HTTP 写接口全矩阵（pick/drop/test/config/ping）均返回 409，status 与 stop 返回 200
         ctrl.send(json.dumps({"id": 10, "cmd": "pick", "ch": 1, "ms": 0}))
         ack10 = _ws_recv_until(ctrl, lambda m: m.get("id") == 10)
         assert ack10.get("ok") == "pick", ack10
 
-        code, _, body = http_call(host, "POST", "/api/v1/pick", {"ch": 2})
-        assert code == 409 and json.loads(body).get("err") == "control_busy", (code, body)
+        v1_state = _ws_recv_until(v1, lambda m: m.get("ev") == "state" and m.get("pump") == [1, 0])
+        assert v1_state.get("id") is None, v1_state
+
+        for path, body_obj in (
+            ("/api/v1/pick", {"ch": 2}),
+            ("/api/v1/drop", {"ch": 1, "ms": 500}),
+            ("/api/v1/test", {"target": "P1", "ms": 500}),
+            ("/api/v1/config", {"drop_ms": 600}),
+            ("/api/v1/ping", {}),
+        ):
+            code, _, body = http_call(host, "POST", path, body_obj)
+            assert code == 409 and json.loads(body).get("err") == "control_busy", (path, code, body)
 
         code, _, body = http_call(host, "GET", "/api/v1/status")
         st_http = json.loads(body)
         assert code == 200 and st_http["pump"] == [1, 0] and st_http["net"]["ws_control"] is True, st_http
 
+        # view 拍急停 stop -> control 必须同步收到 pump:[0,0] 广播
+        v1.send(json.dumps({"id": 12, "cmd": "stop"}))
+        ok12 = _ws_recv_until(v1, lambda m: m.get("id") == 12)
+        assert ok12.get("ok") == "stop", ok12
+        ctrl_stopped = _ws_recv_until(ctrl, lambda m: m.get("ev") == "state" and m.get("pump") == [0, 0])
+        assert ctrl_stopped["pump"] == [0, 0], ctrl_stopped
+
+        # HTTP 急停同样永远放行
+        ctrl.send(json.dumps({"id": 13, "cmd": "pick", "ch": 2, "ms": 0}))
+        _ws_recv_until(ctrl, lambda m: m.get("id") == 13 and m.get("ok") == "pick")
         code, _, body = http_call(host, "POST", "/api/v1/stop", {})
         assert code == 200 and json.loads(body).get("ok") == "stop", (code, body)
 
         # 5. 验证最多 3 路 view：再开 v2、v3（达 3 路上限），再开 v4 时必须只淘汰最旧 v1，control 完好无损
-        v2 = websocket.create_connection(f"ws://{host}/ws?role=view", timeout=3.0)
+        v2 = websocket.create_connection(f"ws://{host}/ws?role=View", timeout=3.0)
         opened.append(v2)
         assert json.loads(v2.recv()) == {"ev": "welcome", "role": "view"}
         json.loads(v2.recv())
@@ -370,15 +402,20 @@ def test_ws_roles(host: str) -> None:
         ack11 = _ws_recv_until(ctrl, lambda m: m.get("id") == 11)
         assert ack11.get("ok") == "ping", ack11
 
-        # 6. force=1 强行接管 control，旧 control 应收到 control_preempted
-        ctrl2 = websocket.create_connection(f"ws://{host}/ws?role=control&force=1", timeout=3.0)
+        # 6. force=true 强行接管 control，旧 control 应收到 control_preempted
+        ctrl2 = websocket.create_connection(f"ws://{host}/ws?role=control&force=true", timeout=3.0)
         opened.append(ctrl2)
         assert json.loads(ctrl2.recv()) == {"ev": "welcome", "role": "control"}
         json.loads(ctrl2.recv())
         preempted = _ws_recv_until(ctrl, lambda m: m.get("ev") == "control_preempted", timeout=1.5)
         assert preempted == {"ev": "control_preempted"}, preempted
 
-        # 7. 关闭 ctrl2 后，HTTP 写控制必须立即恢复 200 OK
+        # 7. WS 超长帧 (>= 256B) 必须返回 line_too_long 并主动断开，不影响其他连接
+        v4.send("{" + "a" * 280 + "}")
+        too_long = _ws_recv_until(v4, lambda m: m.get("err") == "line_too_long", timeout=1.5)
+        assert too_long == {"err": "line_too_long"}, too_long
+
+        # 8. 关闭 ctrl2 后，HTTP 写控制必须立即恢复 200 OK
         ctrl2.close()
         time.sleep(0.3)
         code, _, body = http_call(host, "POST", "/api/v1/pick", {"ch": 1, "ms": 300})

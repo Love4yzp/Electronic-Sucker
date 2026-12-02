@@ -1164,6 +1164,159 @@ void test_http_busy_role_returns_409_except_status_stop_and_serializes_ws_roles(
   ASSERT_FALSE(ctrl.anyOutputActive());
 }
 
+void test_view_only_preserves_id_handles_unknown_and_never_broadcasts_on_reject() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  LineCapture bcast;
+  LineCapture reply;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast);
+  ctrl.begin(0);
+  bcast.clear();
+
+  // 1) ViewOnly 带字符串 id 的写请求 -> 单播 403 且保留 id，严禁触发任何全局广播
+  ASSERT_EQ_INT(
+      403,
+      proto.handleRest("pick", "{\"id\":\"v-42\",\"ch\":1}", 100, LineCapture::write, &reply,
+                       sucker::AccessRole::ViewOnly));
+  ASSERT_EQ_U32(1, static_cast<uint32_t>(reply.lines.size()));
+  ASSERT_TRUE(reply.hasSubstring("\"id\":\"v-42\""));
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"readonly_role\""));
+  ASSERT_EQ_U32(0, static_cast<uint32_t>(bcast.lines.size()));
+
+  // 2) ViewOnly 发未知命令 -> 返回 404 unknown_command（不误报 readonly_role）且不广播
+  reply.clear();
+  ASSERT_EQ_INT(
+      404,
+      proto.handleRest("bogus_cmd", "{\"id\":77}", 120, LineCapture::write, &reply,
+                       sucker::AccessRole::ViewOnly));
+  ASSERT_TRUE(reply.hasSubstring("\"id\":77"));
+  ASSERT_TRUE(reply.hasSubstring("\"err\":\"unknown_command\""));
+  ASSERT_EQ_U32(0, static_cast<uint32_t>(bcast.lines.size()));
+
+  // 3) ViewOnly 发文本 HELP 放行且不喂看门狗
+  ctrl.setWatchdogMs(6000);
+  ctrl.pick(0x01, 0, true, 1000);
+  reply.clear();
+  proto.handleLine("HELP", 5500, LineCapture::write, &reply, sucker::AccessRole::ViewOnly);
+  ASSERT_TRUE(reply.hasSubstring("JSON:"));
+  ASSERT_TRUE(ctrl.tick(7001).watchdogTriggered);
+
+  // 4) ViewOnly 急停 stop 必须打断正在进行的单路 testChannel 并全局广播全关 state
+  ctrl.testChannel(0, 1, 5000, 8000);
+  ASSERT_TRUE(ctrl.testActive());
+  bcast.clear();
+  reply.clear();
+  proto.handleLine("{\"id\":88,\"cmd\":\"stop\"}", 8100, LineCapture::write, &reply,
+                   sucker::AccessRole::ViewOnly);
+  ASSERT_TRUE(reply.hasSubstring("\"id\":88,\"ok\":\"stop\""));
+  ASSERT_FALSE(ctrl.testActive());
+  ASSERT_FALSE(ctrl.anyOutputActive());
+  ASSERT_TRUE(bcast.hasSubstring("\"ev\":\"state\""));
+  ASSERT_TRUE(bcast.hasSubstring("\"test\":\"-\""));
+}
+
+void test_http_busy_blocks_all_write_endpoints_without_mutating_state_or_nvs() {
+  MockDriver drv;
+  MockConfigStore store;
+  sucker::Controller ctrl(drv, &store);
+  LineCapture bcast;
+  LineCapture reply;
+  MockWifi wifi;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast, MockWifi::handle, &wifi);
+  ctrl.begin(0);
+  ctrl.setWatchdogMs(6000);
+  const int savesBefore = store.saveCalls;
+
+  // 先由 Full 角色开启 Zone 1 吸取
+  ASSERT_EQ_INT(200, proto.handleRest("pick", "{\"ch\":1,\"ms\":0}", 1000, LineCapture::write, &reply,
+                                      sucker::AccessRole::Full));
+  bcast.clear();
+
+  // 全覆盖所有写端点：pick / drop / test / config / ping / wifi 均返回 409 且零副作用
+  struct BlockedCase {
+    const char* cmd;
+    const char* body;
+  };
+  const BlockedCase cases[] = {
+      {"pick", "{\"ch\":2,\"ms\":0}"},
+      {"drop", "{\"ch\":1,\"ms\":500}"},
+      {"test", "{\"target\":\"P2\",\"ms\":500}"},
+      {"config", "{\"drop_ms\":1234,\"mode\":\"digital\"}"},
+      {"ping", "{}"},
+      {"wifi", "{\"action\":\"set\",\"ssid\":\"EvilNet\",\"password\":\"12345678\"}"},
+  };
+  for (const auto& c : cases) {
+    reply.clear();
+    ASSERT_EQ_INT(
+        409,
+        proto.handleRest(c.cmd, c.body, 2500, LineCapture::write, &reply, sucker::AccessRole::HttpBusy));
+    ASSERT_TRUE(reply.hasSubstring("\"err\":\"control_busy\""));
+  }
+  ASSERT_TRUE(ctrl.pumpOn(0));
+  ASSERT_FALSE(ctrl.pumpOn(1));
+  ASSERT_FALSE(ctrl.anyValveOn());
+  ASSERT_FALSE(ctrl.testActive());
+  ASSERT_EQ_U32(sucker::DEFAULT_DROP_MS, ctrl.dropMs());
+  ASSERT_EQ_INT(static_cast<int>(sucker::OutMode::Servo), static_cast<int>(ctrl.outMode()));
+  ASSERT_EQ_INT(savesBefore, store.saveCalls);
+  ASSERT_EQ_INT(0, wifi.calls);
+  ASSERT_EQ_U32(0, static_cast<uint32_t>(bcast.lines.size()));
+
+  // HttpBusy 急停 stop 可以打断正在执行的放气脉冲并广播最新状态
+  ASSERT_EQ_INT(200, proto.handleRest("drop", "{\"ch\":1,\"ms\":2000}", 3000, LineCapture::write,
+                                      &reply, sucker::AccessRole::Full));
+  ASSERT_TRUE(ctrl.valveOn(0));
+  bcast.clear();
+  reply.clear();
+  ASSERT_EQ_INT(200, proto.handleRest("stop", "{}", 3100, LineCapture::write, &reply,
+                                      sucker::AccessRole::HttpBusy));
+  ASSERT_FALSE(ctrl.anyOutputActive());
+  ASSERT_TRUE(bcast.hasSubstring("\"valve\":[0,0]"));
+}
+
+void test_full_capacity_state_json_with_ws_roles_fits_without_truncation() {
+  MockDriver drv;
+  sucker::Controller ctrl(drv);
+  LineCapture bcast;
+  LineCapture reply;
+  sucker::Protocol proto(ctrl, LineCapture::write, &bcast);
+  ctrl.begin(0);
+
+  // 拉满所有字符串与数值字段（含 32 字节全需转义的 SSID -> 64 字节 JSON）
+  proto.setDeviceId("sucker-123456789012345678901234");
+  proto.setBoardName("XIAO-ESP32S3-EXTREME-BOARD-NAME");
+
+  sucker::VacuumReading vac;
+  vac.present    = true;
+  vac.hasVacuum  = true;
+  vac.vacuumKpa  = -100.0f;
+  vac.hasGripped = true;
+  vac.gripped    = true;
+  ctrl.setVacuumReading(vac);
+
+  sucker::NetStatus net;
+  snprintf(net.mode, sizeof(net.mode), "apsta");
+  memset(net.ssid, '"', 32);
+  net.ssid[32] = '\0';
+  snprintf(net.ip, sizeof(net.ip), "255.255.255.255");
+  net.hasRssi   = true;
+  net.rssi      = -120;
+  snprintf(net.mdns, sizeof(net.mdns), "sucker-extremely-long-hostname-1234567890.local");
+  net.wsControl = false;
+  net.wsViews   = 3;
+  net.wsClients = 3;
+  proto.setNetStatus(net);
+
+  proto.handleRest("status", "{}", 0xFFFFFFFFU, LineCapture::write, &reply, sucker::AccessRole::Full);
+  ASSERT_EQ_U32(1, static_cast<uint32_t>(reply.lines.size()));
+  const std::string& json = reply.lines[0];
+  ASSERT_TRUE(json.size() < 640);
+  ASSERT_TRUE(json.front() == '{');
+  ASSERT_TRUE(json.back() == '}');
+  ASSERT_TRUE(json.find("\"ws_control\":false,\"ws_views\":3,\"ws_clients\":3") != std::string::npos);
+  ASSERT_TRUE(json.find("\"up\":4294967295}") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -1189,6 +1342,9 @@ int main() {
   RUN_TEST(test_consume_state_dirty_deduplication_across_zones);
   RUN_TEST(test_view_only_role_allows_status_and_stop_but_blocks_writes_and_watchdog_feed);
   RUN_TEST(test_http_busy_role_returns_409_except_status_stop_and_serializes_ws_roles);
+  RUN_TEST(test_view_only_preserves_id_handles_unknown_and_never_broadcasts_on_reject);
+  RUN_TEST(test_http_busy_blocks_all_write_endpoints_without_mutating_state_or_nvs);
+  RUN_TEST(test_full_capacity_state_json_with_ws_roles_fits_without_truncation);
 
   printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
   return (g_failed == 0) ? 0 : 1;
