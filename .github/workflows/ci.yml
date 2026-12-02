@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Host Unit Tests & Secret Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify no local Wi-Fi credentials committed
+        run: |
+          if [ -f firmware/sdkconfig.local.defaults ] || [ -f firmware/sdkconfig ]; then
+            echo "ERROR: local sdkconfig file must never be committed!" >&2
+            exit 1
+          fi
+          if grep -rnE 'CONFIG_SUCKER_DEFAULT_STA_(SSID|PASSWORD)="[^"]+"' firmware/sdkconfig.defaults* ; then
+            echo "ERROR: non-empty default STA credentials found in tracked sdkconfig defaults!" >&2
+            exit 1
+          fi
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build and run host C++17 sucker_core tests
+        run: |
+          cmake -S firmware/host_test -B firmware/build-host-test -G Ninja
+          cmake --build firmware/build-host-test
+          ctest --test-dir firmware/build-host-test --output-on-failure -V
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Run Python CLI unit tests and syntax check
+        run: |
+          uv run -m unittest discover -s tests/unit -v
+          uv run -m py_compile host/cli.py tests/unit/test_cli.py tests/hil/device_test.py
+
+  build-firmware:
+    name: Build Firmware (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.4
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32c3, esp32s3, esp32c6]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build ESP-IDF firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          source /opt/esp/idf/export.sh >/dev/null
+          cd firmware
+          BDIR="build-${{ matrix.target }}"
+          idf.py -B "$BDIR" \
+            -DIDF_TARGET="${{ matrix.target }}" \
+            -DSDKCONFIG="${BDIR}/sdkconfig" \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.${{ matrix.target }}" \
+            build
+          idf.py -B "$BDIR" size

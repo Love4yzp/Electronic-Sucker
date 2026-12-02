@@ -26,7 +26,8 @@
 |---|---|
 | Python 依赖与命令统一由 `uv` 管理，禁止直接用 `python3 -m` / `pip` | 根目录 `pyproject.toml` + `uv.lock` 为单一依赖源；统一 CLI 入口 `host/cli.py`（`uv run sucker`）；review 检查 |
 | 固件全系使用原生 ESP-IDF v5.5+（CMake + `idf.py`），禁用 Arduino 与第三方 Arduino 库 | `firmware/CMakeLists.txt` + `firmware/sdkconfig.defaults*`；review 检查 |
-| 绝不将私有 Wi-Fi SSID/密码明文写入 Git 跟踪文件 | 本地覆盖统一写 `firmware/sdkconfig.local.defaults`，与 `firmware/sdkconfig`、`firmware/build*/` 一并纳入 `.gitignore` |
+| 绝不将私有 Wi-Fi SSID/密码明文写入 Git 跟踪文件 | 本地覆盖统一写 `firmware/sdkconfig.local.defaults`（`.gitignore`）；`.github/workflows/ci.yml` 与 `release.yml` 自动门禁阻断非空默认凭证 |
+| 发版统一走 Git Tag 触发云端洁净构建，不在本地手工打公网 `.bin` | 推新 `v*` Tag（如 `git tag -a v3.0.1 && git push origin v3.0.1`）自动触发 `.github/workflows/release.yml`：过单测 → `espressif/idf:v5.5.4` 编 C3/S3/C6 合并固件 → 发 GitHub Release |
 | 改行为必须同步 `docs/architecture.md` 与 `docs/protocol.md` | review 检查；文档页脚声明 |
 | 看门狗超时非 0 下限 `>= 6000 ms`，且只读查询与畸形输入绝不喂看门狗 | `Controller::clampWatchdog()` + `Protocol` 仅控制/保活命令调 `touch()` + `host_test` 与 `device_test.py --watchdog-safety` 双端断言 |
 | 改通道映射 / I2C 地址只改 `firmware/components/sucker_core/include/sucker/config.h` 或 `Kconfig.projbuild` | 改完后必须同步 `README.md` / `README_zh.md` 接线表、`docs/architecture.md` |

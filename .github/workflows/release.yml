@@ -1,0 +1,159 @@
+name: Release Firmware
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and attach/update release assets (e.g. v3.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify-tests:
+    name: Verify Host & CLI Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Guard against committed Wi-Fi credentials
+        run: |
+          if [ -f firmware/sdkconfig.local.defaults ] || [ -f firmware/sdkconfig ]; then
+            echo "ERROR: local sdkconfig file must never be committed!" >&2
+            exit 1
+          fi
+          if grep -rnE 'CONFIG_SUCKER_DEFAULT_STA_(SSID|PASSWORD)="[^"]+"' firmware/sdkconfig.defaults* ; then
+            echo "ERROR: non-empty default STA credentials found in tracked sdkconfig defaults!" >&2
+            exit 1
+          fi
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Run host C++17 sucker_core unit tests
+        run: |
+          cmake -S firmware/host_test -B firmware/build-host-test -G Ninja
+          cmake --build firmware/build-host-test
+          ctest --test-dir firmware/build-host-test --output-on-failure -V
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Run Python CLI unit tests
+        run: |
+          uv run -m unittest discover -s tests/unit -v
+          uv run -m py_compile host/cli.py tests/unit/test_cli.py tests/hil/device_test.py
+
+  build-release-bins:
+    name: Build Clean Merged Binary (${{ matrix.target }})
+    needs: verify-tests
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.4
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32c3, esp32s3, esp32c6]
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Build clean public firmware and merge binary
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          source /opt/esp/idf/export.sh >/dev/null
+          cd firmware
+          BDIR="build-release-${TARGET}"
+          mkdir -p release-out
+          idf.py -B "$BDIR" \
+            -DIDF_TARGET="$TARGET" \
+            -DSDKCONFIG="${BDIR}/sdkconfig" \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.${TARGET}" \
+            build
+
+          # 强制核验公网固件未烘焙任何默认 STA 凭证
+          grep -q '^CONFIG_SUCKER_DEFAULT_STA_SSID=""$' "${BDIR}/sdkconfig"
+          grep -q '^CONFIG_SUCKER_DEFAULT_STA_PASSWORD=""$' "${BDIR}/sdkconfig"
+
+          OUT_BIN="../release-out/electronic-sucker-${RELEASE_TAG}-xiao-${TARGET}-merged.bin"
+          (cd "$BDIR" && esptool.py --chip "$TARGET" merge_bin -o "$OUT_BIN" @flash_args)
+          ls -lh "release-out/"
+
+      - name: Upload merged binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.target }}
+          path: firmware/release-out/*.bin
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-release-bins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum electronic-sucker-*-merged.bin > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## Electronic-Sucker ${RELEASE_TAG}
+
+          Clean public ESP-IDF v5.5 merged firmware builds (zero pre-baked Wi-Fi credentials; boots into \`Sucker-<MAC4>\` AP provisioning mode on first boot).
+
+          ### Quick Flash (offset \`0x0\`)
+
+          | Board | Merged Binary | Flash Command |
+          |---|---|---|
+          | **XIAO ESP32S3** *(recommended)* | \`electronic-sucker-${RELEASE_TAG}-xiao-esp32s3-merged.bin\` | \`esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 write_flash 0x0 electronic-sucker-${RELEASE_TAG}-xiao-esp32s3-merged.bin\` |
+          | **XIAO ESP32C3** | \`electronic-sucker-${RELEASE_TAG}-xiao-esp32c3-merged.bin\` | \`esptool.py --chip esp32c3 -p /dev/ttyACM0 -b 460800 write_flash 0x0 electronic-sucker-${RELEASE_TAG}-xiao-esp32c3-merged.bin\` |
+          | **XIAO ESP32C6** | \`electronic-sucker-${RELEASE_TAG}-xiao-esp32c6-merged.bin\` | \`esptool.py --chip esp32c6 -p /dev/ttyACM0 -b 460800 write_flash 0x0 electronic-sucker-${RELEASE_TAG}-xiao-esp32c6-merged.bin\` |
+
+          Verify downloads against \`SHA256SUMS.txt\`. Protocol specification: [\`docs/protocol.md\`](https://github.com/${{ github.repository }}/blob/${RELEASE_TAG}/docs/protocol.md).
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              --title "${RELEASE_TAG} — Electronic-Sucker ESP-IDF Firmware" \
+              --notes-file release-notes.md \
+              --generate-notes \
+              release-assets/*
+          fi
