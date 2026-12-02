@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -119,6 +120,70 @@ class TestSerialBridgeCore(unittest.TestCase):
 
         b._handle_line("{not valid json")
         self.assertEqual(b.log[-1]["text"], "{not valid json")
+
+
+class TestLanIPsAndServiceUrls(unittest.TestCase):
+    """局域网开放与多 IP 展示（--lan / --host 0.0.0.0）。"""
+
+    def test_is_lan_ipv4_filters_loopback_linklocal_and_garbage(self):
+        f = bridge_mod._is_lan_ipv4
+        self.assertTrue(f("192.168.1.23"))
+        self.assertTrue(f("10.0.0.5"))
+        self.assertTrue(f("172.16.3.9"))
+        self.assertFalse(f("127.0.0.1"))       # 回环
+        self.assertFalse(f("127.0.1.1"))       # /etc/hosts 别名回环
+        self.assertFalse(f("169.254.9.9"))     # 链路本地
+        self.assertFalse(f("0.0.0.0"))         # 通配
+        self.assertFalse(f("not-an-ip"))
+        self.assertFalse(f(""))
+        self.assertFalse(f("192.168.1"))       # 段数不足
+
+    def test_local_ipv4_addresses_dedupes_keeps_order_and_filters(self):
+        fake = ["192.168.1.23", "127.0.1.1", "192.168.1.23", "169.254.9.9", "10.0.0.5"]
+        with unittest.mock.patch.object(bridge_mod, "_system_ipv4_candidates", return_value=fake):
+            self.assertEqual(bridge_mod.local_ipv4_addresses(), ["192.168.1.23", "10.0.0.5"])
+
+    def test_local_ipv4_addresses_swallows_probe_failure(self):
+        def boom():
+            raise OSError("no network")
+        with unittest.mock.patch.object(bridge_mod, "_system_ipv4_candidates", side_effect=boom):
+            self.assertEqual(bridge_mod.local_ipv4_addresses(), [])
+
+    def test_service_urls_loopback_bind_shows_only_local(self):
+        urls = bridge_mod.service_urls("127.0.0.1", 8787, ["192.168.1.23"])
+        self.assertEqual(urls, ["http://127.0.0.1:8787/"])
+
+    def test_service_urls_wildcard_bind_lists_loopback_then_lan_ips(self):
+        urls = bridge_mod.service_urls("0.0.0.0", 8787, ["192.168.1.23", "10.0.0.5"])
+        self.assertEqual(
+            urls,
+            ["http://127.0.0.1:8787/", "http://192.168.1.23:8787/", "http://10.0.0.5:8787/"],
+        )
+
+    def test_service_urls_specific_bind_keeps_host_first(self):
+        urls = bridge_mod.service_urls("192.168.1.23", 8787, ["192.168.1.23", "10.0.0.5"])
+        self.assertEqual(urls, ["http://192.168.1.23:8787/", "http://127.0.0.1:8787/"])
+
+    def test_service_urls_ipv6_wildcard_treated_as_wildcard(self):
+        urls = bridge_mod.service_urls("::", 8787, ["192.168.1.23"])
+        self.assertEqual(urls, ["http://127.0.0.1:8787/", "http://192.168.1.23:8787/"])
+
+    def test_snapshot_includes_urls_and_lan_open(self):
+        b = bridge_mod.SerialBridge(None, settings_file=self._settings_path())
+        self.assertEqual(b.snapshot()["urls"], [])
+        self.assertFalse(b.snapshot()["lan_open"])
+
+        b.http_urls = ["http://127.0.0.1:8787/", "http://192.168.1.23:8787/"]
+        b.lan_open = True
+        snap = b.snapshot()
+        self.assertEqual(snap["urls"], ["http://127.0.0.1:8787/", "http://192.168.1.23:8787/"])
+        self.assertTrue(snap["lan_open"])
+
+    def _settings_path(self) -> str:
+        if not hasattr(self, "_tmp"):
+            self._tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(self._tmp.cleanup)
+        return os.path.join(self._tmp.name, "settings.json")
 
 
 class TestBridgeHTTPAPI(unittest.TestCase):

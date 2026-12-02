@@ -36,7 +36,7 @@ XIAO ESP32 固件（`firmware/`，PlatformIO + Arduino 框架）→ I2C 驱动 G
 | 修 bug 先写失败的回归测试再改实现 | 固件补 `firmware/test/test_controller/test_main.cpp`，上位机补 `tests/unit/test_bridge.py`，使用 `.agents/skills/tdd` |
 | 测试断言用唯一标识（如 `"ev":"watchdog"` 而非 `watchdog`） | `docs/architecture.md` §9.4 的教训；review 检查 |
 | 输出信号默认 50Hz 舵机式 PWM（544~2400 us），不要默认改成高低电平 | `config.h` 默认 `OutMode::Servo`；厂家模块收的是舵机信号 |
-| 服务只绑定 `127.0.0.1` | review 检查；`--host 0.0.0.0` 仅限用户显式要求 |
+| 服务默认只绑定 `127.0.0.1`，局域网开放必须用户显式传入 | review 检查；仅 `--lan` / `--host 0.0.0.0` 显式开放，开放时必须在启动横幅输出「无认证」警告 |
 
 ## 固件改动的三个雷区（来自实测缺陷与硬件特性，详见 `docs/architecture.md` §9）
 

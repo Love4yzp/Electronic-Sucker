@@ -8,11 +8,12 @@
 
 用法:
     uv run host/bridge/bridge.py                  # 自动找串口，监听 127.0.0.1:8787
+    uv run host/bridge/bridge.py --lan            # 开放局域网访问，横幅与网页列出所有可达地址
     uv run host/bridge/bridge.py --list           # 只列出候选串口
     uv run host/bridge/bridge.py --port /dev/ttyACM0
     uv run host/bridge/bridge.py --http-port 8787 --open
 
-HTTP 接口（只绑定 127.0.0.1，局域网访问不到）:
+HTTP 接口（默认只绑定 127.0.0.1；--lan / --host 0.0.0.0 时开放局域网，接口无认证）:
     GET  /                      控制网页
     GET  /api/status            串口 + 设备实时状态
     GET  /api/events            SSE 实时事件流
@@ -30,6 +31,8 @@ import json
 import os
 import queue
 import signal
+import socket
+import struct
 import sys
 import threading
 import time
@@ -108,6 +111,125 @@ PORT_PATTERNS = [
 PORT_BLOCKLIST = ("Bluetooth", "debug-console", "wlan-debug")
 
 
+# ============================== 局域网地址探测 ==============================
+
+# Linux ioctl 请求码：读取网卡 IPv4（只读操作，无需特权）
+SIOCGIFADDR = 0x8915
+# 明显不会是「手机/其他电脑所在局域网」的虚拟网卡前缀
+# （lo 回环 / docker 容器网桥 / veth 容器对端 / virbr 虚拟机网桥 / tun·tap·wg 隧道）
+IFACE_BLOCKLIST = ("lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg")
+
+
+def _is_lan_ipv4(ip: str) -> bool:
+    """过滤回环 / 链路本地 / 通配地址，保留可被局域网设备访问的 IPv4。"""
+    parts = ip.split(".")
+    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        return False
+    first, second = int(parts[0]), int(parts[1])
+    if first in (0, 127):               # 通配 / 回环
+        return False
+    if first == 169 and second == 254:  # 链路本地
+        return False
+    return True
+
+
+def _probe_default_route_ip() -> str | None:
+    """UDP connect 探测默认路由出口 IP（UDP connect 不实际发包）。失败返回 None。"""
+    for probe in ("8.8.8.8", "223.5.5.5", "1.1.1.1"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((probe, 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return None
+
+
+def _iface_ipv4_addresses() -> list[str]:
+    """Linux：逐网卡 ioctl 读取 IPv4。其他平台或枚举失败时返回空列表。"""
+    if sys.platform != "linux":
+        return []
+    try:
+        import fcntl
+        names = [name for _, name in socket.if_nameindex()]
+    except (ImportError, OSError):
+        return []
+    found: list[str] = []
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for name in names:
+            if name.startswith(IFACE_BLOCKLIST):
+                continue
+            try:
+                packed = struct.pack("256s", name.encode("utf-8")[:255])
+                ip = socket.inet_ntoa(fcntl.ioctl(s.fileno(), SIOCGIFADDR, packed)[20:24])
+                found.append(ip)
+            except (OSError, struct.error):
+                continue
+    finally:
+        s.close()
+    return found
+
+
+def _system_ipv4_candidates() -> list[str]:
+    """尽力枚举本机 IPv4 候选。
+
+    优先网卡 ioctl 枚举（带虚拟网卡屏蔽，最可靠）；枚举不可用时回退到
+    默认路由探测 + 主机名解析（macOS / Windows 路径）。
+    """
+    cands = _iface_ipv4_addresses()
+    if cands:
+        return cands
+    primary = _probe_default_route_ip()
+    if primary:
+        cands.append(primary)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            cands.append(info[4][0])
+    except OSError:
+        pass
+    return cands
+
+
+def local_ipv4_addresses() -> list[str]:
+    """本机可被局域网访问的 IPv4，按展示顺序去重（网卡枚举结果优先）。"""
+    try:
+        candidates = _system_ipv4_candidates()
+    except OSError:
+        candidates = []
+    ordered: list[str] = []
+    for ip in candidates:
+        if _is_lan_ipv4(ip) and ip not in ordered:
+            ordered.append(ip)
+    return ordered
+
+
+def service_urls(host: str, http_port: int, lan_ips: list[str] | None = None) -> list[str]:
+    """网页地址展示顺序：本机回环在前，局域网地址随后。
+
+    只有通配（0.0.0.0）或绑定到具体非回环地址时才列出局域网地址；
+    只绑 127.0.0.1 时局域网本来就不可达，列出来反而误导。
+    """
+    port = int(http_port)
+    loopback = f"http://127.0.0.1:{port}/"
+    if host in ("127.0.0.1", "localhost"):
+        return [loopback]
+    if host in ("0.0.0.0", "::"):  # IPv4/IPv6 通配绑定：所有网卡地址均可达
+        ips = local_ipv4_addresses() if lan_ips is None else lan_ips
+        urls = [loopback] + [f"http://{ip}:{port}/" for ip in ips]
+    else:  # 绑定到具体地址：只有该地址与回环可达
+        urls = [f"http://{host}:{port}/", loopback]
+    ordered: list[str] = []
+    for u in urls:
+        if u not in ordered:
+            ordered.append(u)
+    return ordered
+
+
 # ============================== 串口桥 ==============================
 
 class SerialBridge:
@@ -135,6 +257,8 @@ class SerialBridge:
             "server_time": time.time(),
         }
         self.state.update(self.settings)
+        self.http_urls: list[str] = []  # 由 main() 启动时填充；/api/status 与网页展示用
+        self.lan_open = False           # 是否绑定了非回环地址（局域网开放）
         self._stop = threading.Event()
 
     # ---------------- 事件广播 ----------------
@@ -200,6 +324,8 @@ class SerialBridge:
         s["stale"] = bool(
             s["connected"] and s["last_seen"] and (time.time() - s["last_seen"] > 5)
         )
+        s["urls"] = list(self.http_urls)
+        s["lan_open"] = bool(self.lan_open)
         return s
 
     # ---------------- 串口收发 ----------------
@@ -583,11 +709,16 @@ def main():
     ap = argparse.ArgumentParser(description="电子吸盘串口桥接服务")
     ap.add_argument("--port", help="指定串口设备，例如 /dev/ttyACM0 或 /dev/cu.usbmodem14101")
     ap.add_argument("--http-port", type=int, default=8787, help="网页端口，默认 8787")
-    ap.add_argument("--host", default="127.0.0.1", help="绑定地址，默认仅本机")
+    ap.add_argument("--host", default="127.0.0.1", help="绑定地址，默认仅本机 127.0.0.1")
+    ap.add_argument("--lan", action="store_true",
+                    help="开放局域网访问（等价 --host 0.0.0.0）；HTTP 接口无认证，请确认网络环境可信")
     ap.add_argument("--config", default=None, help="参数配置文件路径，默认 ~/.config/electronic-sucker/settings.json")
     ap.add_argument("--list", action="store_true", help="列出候选串口后退出")
     ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = ap.parse_args()
+
+    if args.lan and args.host == "127.0.0.1":
+        args.host = "0.0.0.0"
 
     if args.list:
         ports = candidate_ports()
@@ -607,17 +738,25 @@ def main():
 
     httpd = QuietHTTPServer((args.host, args.http_port), make_handler(bridge))
     httpd.daemon_threads = True
-    url = f"http://{args.host}:{args.http_port}/"
+
+    lan_open = args.host not in ("127.0.0.1", "localhost")
+    bridge.lan_open = lan_open
+    bridge.http_urls = service_urls(args.host, args.http_port)
 
     print("=" * 62)
     print("  电子吸盘控制器")
-    print(f"  网页地址 : {url}")
+    print(f"  网页地址 : {bridge.http_urls[0]}")
+    for extra in bridge.http_urls[1:]:
+        note = "" if "127.0.0.1" in extra else "   ← 局域网设备（手机/平板）用这个"
+        print(f"             {extra}{note}")
+    if lan_open:
+        print("  ⚠ 已开放局域网：HTTP 接口无认证，局域网内任何设备都能控制气泵/电磁阀")
     print(f"  串口     : {args.port or '自动探测'}")
     print("  停止服务 : Ctrl+C")
-    print("=" * 62)
+    print("=" * 62, flush=True)  # 重定向到文件/日志收集时也能立刻看到横幅
 
     if args.open:
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.8, lambda: webbrowser.open(bridge.http_urls[0])).start()
 
     def shutdown(signum, frame):
         print("\n正在停止，并发送 STOP 关闭全部四路输出 ...")
