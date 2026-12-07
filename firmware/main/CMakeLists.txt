@@ -4,7 +4,6 @@ idf_component_register(
     "board.cpp"
     "nvs_store.cpp"
     "serial_io.cpp"
-    "captive_dns.cpp"
     "net_manager.cpp"
     "http_server.cpp"
   INCLUDE_DIRS

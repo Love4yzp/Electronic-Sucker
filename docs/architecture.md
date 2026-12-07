@@ -78,13 +78,13 @@ firmware/
 │   │   └── protocol.{h,cpp}                  # 四端同构 JSON + 文本兼容解析器、单播 ACK / 广播 Event
 │   └── pca9685/                              # 原生 driver/i2c_master 驱动（上电单字节 FULL-OFF + 25MHz EXTCLK）
 ├── main/
+│   ├── app.h                                 # 应用层内部公共声明、命令总线结构与 RAII 锁
 │   ├── app_main.cpp                          # 启动顺序编排 + 高优先级 Control Task
-│   ├── board.{h,cpp}                         # LED、BOOT 键 3s 长按去抖、C6 RF 开关、MAC 派生 ID
-│   ├── nvs_store.{h,cpp}                     # 参数与 Wi-Fi 凭证 NVS 持久化（含 cleared 防重置回退标记）
-│   ├── serial_io.{h,cpp}                     # USB Serial/JTAG (10ms 写超时) + UART1 (RX 上拉)
-│   ├── net_manager.{h,cpp}                   # STA / AP / APSTA 状态机 + WIFI_PS_NONE + mDNS + 空闲防踢线
-│   ├── captive_dns.{h,cpp}                   # 仅 AP 态运行的 UDP:53 Captive Portal DNS 劫持
-│   └── http_server.{h,cpp}                   # 原生 esp_http_server：/api/v1/* 同步 RPC + /ws + AP 态 1KB 配网页
+│   ├── board.cpp                             # LED、BOOT 键 3s 长按去抖、C6 RF 开关、MAC 派生 ID
+│   ├── nvs_store.cpp                         # 参数与 Wi-Fi 凭证 NVS 持久化（含 cleared 防重置回退标记）
+│   ├── serial_io.cpp                         # USB Serial/JTAG (10ms 写超时) + UART1 (RX 上拉)
+│   ├── net_manager.cpp                       # STA / AP / APSTA 状态机 + WIFI_PS_NONE + mDNS + AP 态 Captive DNS
+│   └── http_server.cpp                       # 原生 esp_http_server：/api/v1/* 同步 RPC + /ws + AP 态配网页
 └── host_test/                                # 宿主机 CMake + CTest（-Wall -Wextra -Werror -Wpedantic）
 ```
 
